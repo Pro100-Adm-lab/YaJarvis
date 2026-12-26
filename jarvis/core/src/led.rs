@@ -207,6 +207,8 @@ struct St {
     frames: u64,
     lvl_at: Instant,
     phase: Mode,
+    #[cfg(target_os = "android")]
+    android_preview: Option<(Mode, Instant)>,
     doa: Option<(f64, Instant)>,
     muted: bool,
     vol_flash: Option<VolumeFlash>,
@@ -2979,6 +2981,8 @@ impl Leds {
                 frames: 0,
                 lvl_at: now,
                 phase: Mode::Off,
+                #[cfg(target_os = "android")]
+                android_preview: None,
                 doa: None,
                 muted: false,
                 vol_flash: None,
@@ -3623,6 +3627,11 @@ impl Leds {
     ) {
         let same = {
             let mut st = self.inner.st.lock().unwrap();
+            #[cfg(target_os = "android")]
+            {
+                // На Android виртуальный индикатор работает и без аппаратных светодиодов.
+                st.android_preview = Some((mode, Instant::now() + dur));
+            }
             let c = color_rgbw_with_matrix(hex, bright, &st.matrix);
             st.palette.set(mode, c);
             st.bright_k = bright.clamp(0, 100) as f64 / 100.0;
@@ -3665,6 +3674,16 @@ impl Leds {
     /// Что делает Джарвис (даже если подсветки нет) — для панели.
     pub fn phase(&self) -> Mode {
         self.inner.st.lock().unwrap().phase
+    }
+
+    #[cfg(target_os = "android")]
+    pub(crate) fn android_phase(&self) -> (Mode, Mode) {
+        let st = self.inner.st.lock().unwrap();
+        let indicator = st
+            .android_preview
+            .filter(|&(_, until)| Instant::now() < until)
+            .map_or(st.phase, |(mode, _)| mode);
+        (st.phase, indicator)
     }
 
     pub fn set(&self, mode: Mode) {
@@ -4547,6 +4566,8 @@ mod tests {
                 frames: 0,
                 lvl_at: now,
                 phase: Mode::Off,
+                #[cfg(target_os = "android")]
+                android_preview: None,
                 doa: None,
                 muted: false,
                 vol_flash: None,
@@ -4644,6 +4665,8 @@ mod tests {
                     frames: 0,
                     lvl_at: now,
                     phase: Mode::Off,
+                    #[cfg(target_os = "android")]
+                    android_preview: None,
                     doa: None,
                     muted: false,
                     vol_flash: None,
@@ -4760,6 +4783,8 @@ mod tests {
             frames: 0,
             lvl_at: now,
             phase: Mode::Thinking,
+            #[cfg(target_os = "android")]
+            android_preview: None,
             doa: None,
             muted: false,
             vol_flash: None,
@@ -4867,6 +4892,8 @@ mod tests {
                     frames: 0,
                     lvl_at: now,
                     phase: Mode::Off,
+                    #[cfg(target_os = "android")]
+                    android_preview: None,
                     doa: None,
                     muted: true,
                     vol_flash: None,
@@ -4969,6 +4996,8 @@ mod tests {
                     frames: 0,
                     lvl_at: now,
                     phase: Mode::Off,
+                    #[cfg(target_os = "android")]
+                    android_preview: None,
                     doa: None,
                     muted: false,
                     vol_flash: None,
@@ -5255,6 +5284,8 @@ mod tests {
             frames: 0,
             lvl_at: now,
             phase: Mode::Off,
+            #[cfg(target_os = "android")]
+            android_preview: None,
             doa: None,
             muted: false,
             vol_flash: None,

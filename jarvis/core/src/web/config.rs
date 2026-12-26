@@ -105,6 +105,8 @@ fn patch_settings_for(s: &mut Settings, v: &Value, model: &str) -> Result<(), st
         "watchdog",
         "backup_include_sensitive",
         "music_source",
+        #[cfg(target_os = "android")]
+        "android_commands",
         "offline_home_commands",
         "bio_thresholds",
         "counteractivation_enabled",

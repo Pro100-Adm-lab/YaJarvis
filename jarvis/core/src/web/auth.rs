@@ -94,6 +94,19 @@ fn session_values(headers: &HeaderMap) -> impl Iterator<Item = &str> {
         .map(|(_, v)| v)
 }
 
+/// Значение cookie с указанным именем. Нужно встраиваемому WebView (yj_embedded):
+/// сессии там нет, но запрос идёт с loopback от самого приложения.
+fn cookie_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .filter_map(|kv| kv.trim().split_once('='))
+        .find(|(k, _)| *k == name)
+        .map(|(_, v)| v)
+}
+
 /// Срок действующего входа. None — cookie нет, она подделана, просрочена или подписана старым ключом.
 fn session_expiry(key: &str, headers: &HeaderMap, now: i64) -> Option<i64> {
     session_values(headers).filter_map(|c| valid_until(key, c, now)).max()
@@ -140,8 +153,20 @@ fn with_cookie(mut r: Response, c: HeaderValue) -> Response {
     r
 }
 
+#[cfg(target_os = "android")]
+fn embedded_webview(req: &Request) -> bool {
+    req.extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .is_some_and(|peer| peer.0.ip().is_loopback())
+        && cookie_value(req.headers(), "yj_embedded") == Some(super::android::WEBVIEW.as_str())
+}
+
 /// Только для вошедших. Пароля ещё нет — 428 и предложение задать.
 pub async fn require(State(app): State<App>, req: Request, next: Next) -> Response {
+    #[cfg(target_os = "android")]
+    if embedded_webview(&req) {
+        return next.run(req).await;
+    }
     let https = super::tls::is_https(&req);
     let (no_pw, https_only) = app.store.with(|s| (s.password_hash.is_empty(), s.https_only));
     if https_only && !https {
@@ -185,6 +210,10 @@ pub fn valid_bearer(app: &App, headers: &HeaderMap) -> bool {
 }
 
 pub async fn require_ha_bridge(State(app): State<App>, req: Request, next: Next) -> Response {
+    #[cfg(target_os = "android")]
+    if embedded_webview(&req) {
+        return next.run(req).await;
+    }
     if valid_bearer(&app, req.headers()) {
         return next.run(req).await;
     }

@@ -13,7 +13,10 @@ pub(crate) mod backup;
 pub(crate) mod sale_prep;
 mod chatgpt;
 mod config;
+#[cfg(not(target_os = "android"))]
 mod console;
+#[cfg(target_os = "android")]
+mod android;
 pub(crate) mod diagnostics;
 pub(crate) mod firmware_info;
 mod device;
@@ -210,12 +213,15 @@ pub fn router(app: App) -> Router {
         .route("/api/stats", get(diagnostics::stats))
         .route("/api/logs", get(diagnostics::logs))
         .route("/api/logs/hardware", get(diagnostics::hardware))
-        .route("/api/logs/report", get(diagnostics::report))
+        .route("/api/logs/report", get(diagnostics::report));
+    #[cfg(not(target_os = "android"))]
+    let api = api
         .route("/api/console/session", post(console::create))
         .route("/api/console/stream", get(console::stream))
         .route("/api/console/input", post(console::input))
         .route("/api/console/resize", post(console::resize))
-        .route("/api/console/close", post(console::close))
+        .route("/api/console/close", post(console::close));
+    let api = api
         .route("/api/leds/preview", post(device::leds))
         .route("/api/leds/mood", post(device::leds_mood))
         .route("/api/leds/lamp", get(device::leds_lamp_get).post(device::leds_lamp))
@@ -482,7 +488,7 @@ pub(crate) fn local_ip(ip: IpAddr) -> bool {
 /// Общие правила для всех запросов.
 async fn guard(State(app): State<App>, ConnectInfo(peer): ConnectInfo<SocketAddr>, req: Request, next: Next) -> Response {
     let (lan_only, https_only) = app.store.with(|s| (s.lan_only, s.https_only));
-    if lan_only && !local_ip(peer.ip()) {
+    if (cfg!(target_os = "android") || lan_only) && !local_ip(peer.ip()) {
         return (StatusCode::FORBIDDEN, "Доступ только из домашней сети").into_response();
     }
     let https = tls::is_https(&req);
@@ -996,7 +1002,12 @@ pub async fn serve(app: App, addr: &str, explicit: bool) -> std::io::Result<()> 
     } else {
         log::info!("веб-настройки: http(s)://<ip колонки>:{port} и http(s)://{domain}");
     }
-    tls::serve_dual(listener, router(app.clone()), app.tls.clone()).await
+    #[cfg(target_os = "android")]
+    tokio::spawn(android::control(app.clone()));
+    let routes = router(app.clone());
+    #[cfg(target_os = "android")]
+    tokio::spawn(android::serve_lan(routes.clone()));
+    tls::serve_dual(listener, routes, app.tls.clone()).await
 }
 
 pub fn empty(code: StatusCode) -> Response {

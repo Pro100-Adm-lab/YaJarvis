@@ -1,4 +1,5 @@
 <script>
+  import { androidPanel } from "#helpers/platform.js";
   import SettingSelect from "#components/SettingSelect.svelte";
   import { page } from "$app/state";
   import { ask } from "#helpers/ask.js";
@@ -106,7 +107,7 @@
   }
 </script>
 
-<header class="ph"><h1>{current?.[1]}</h1></header>
+<header class="ph"><h1>{current?.[1] || (androidPanel ? "Безопасность" : "")}</h1></header>
 
 {#if current?.[2] === "/security#updates"}
 <Updates />
@@ -132,7 +133,7 @@
 <section class="sec">
   <div class="sec-b">
     <Backup />
-    <a class="btn ghost" href="/security#reset">Сброс и подготовка к продаже</a>
+    {#if !androidPanel}<a class="btn ghost" href="/security#reset">Сброс и подготовка к продаже</a>{/if}
   </div>
 </section>
 
@@ -212,6 +213,7 @@
   </form>
 </section>
 
+{#if !androidPanel}
 <section class="sec">
   <div class="sec-h"><h2>Сетевые службы</h2><p>Служебные входы в колонку из домашней сети.</p></div>
   <div class="sec-b">
@@ -231,6 +233,7 @@
     {/each}
   </div>
 </section>
+{/if}
 
 {/if}
 
