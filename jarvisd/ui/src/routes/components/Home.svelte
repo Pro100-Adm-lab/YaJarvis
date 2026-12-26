@@ -1,4 +1,5 @@
 <script>
+  import { androidPanel } from "#helpers/platform.js";
   import { onMount } from "svelte";
   import { goto } from "$app/navigation";
   import { page } from "$app/state";
@@ -76,15 +77,15 @@
   async function loadUpdates() {
     try { dismissedUpdates = localStorage.getItem(seenUpdates) || ""; } catch {}
     try {
-      const core = await api("GET", "/api/update");
-      if (!core?.check) return;
+      const core = androidPanel ? null : await api("GET", "/api/update");
+      if (!androidPanel && !core?.check) return;
       PL.data = await api("GET", "/api/plugins");
       await Promise.all([plCatalog(false, "official"), plCatalog(false, "community")]);
       const fresh = (PL.data?.installed || []).filter(p => plHasUpdate(p)).map(p => ({
         name: p.name || p.id, official: !!p.official, key: `${p.id}@${p.version}`,
       }));
       updates = {
-        core: core.available && core.latest ? { key: "core@" + core.latest, version: core.latest } : null,
+        core: core?.available && core.latest ? { key: "core@" + core.latest, version: core.latest } : null,
         official: fresh.filter(p => p.official),
         community: fresh.filter(p => !p.official),
       };
@@ -526,7 +527,7 @@
       <button type="button" class="btn sm primary home-edit-act" disabled={savingLayout} onclick={saveEdit}>{savingLayout ? "Сохраняю…" : "Сохранить"}</button>
       <button type="button" class="btn sm ghost home-edit-act" disabled={savingLayout} onclick={cancelEdit}>Отмена</button>
     {/if}
-    <a class="device-status home-hide-edit-mob" href="/speaker">
+    <a class="device-status home-hide-edit-mob" href={androidPanel ? "/speaker#wake" : "/speaker"}>
       <i class:online={overview.micOnline && !overview.micMuted}></i>
       {overview.micMuted ? "Микрофон выкл." : overview.micOnline ? "На связи" : "Нет микрофона"}
       {@html icon("tune")}

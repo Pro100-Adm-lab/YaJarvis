@@ -394,6 +394,11 @@ pub async fn state(
         "security": super::remote_access::checks(&app.data_dir).await,
     });
     out["dns"] = crate::dns::info(&app.data_dir);
+    #[cfg(target_os = "android")]
+    {
+        out["settings"]["android_commands"] = s.android_commands.into();
+        out["standalone"]["offline_commands_available"] = true.into();
+    }
     let o = out.as_object_mut().unwrap();
     for (k, v) in catalog() {
         o.insert(k.clone(), v.clone());

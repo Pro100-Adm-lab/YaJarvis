@@ -1107,6 +1107,9 @@ pub struct Settings {
     pub music_source: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub alarm_stream_url: String,
+    #[cfg(target_os = "android")]
+    #[serde(default = "default_true")]
+    pub android_commands: bool,
     pub offline_home_commands: bool,
     /// Устаревшее поле (до переноса в профиль человека): читается только для миграции.
     #[serde(default, skip_serializing)]
@@ -1285,6 +1288,8 @@ impl Default for Settings {
             backup_include_sensitive: false,
             music_source: String::new(),
             alarm_stream_url: String::new(),
+            #[cfg(target_os = "android")]
+            android_commands: true,
             offline_home_commands: false,
             bio_enabled: false,
             bio_auto_profile: false,
