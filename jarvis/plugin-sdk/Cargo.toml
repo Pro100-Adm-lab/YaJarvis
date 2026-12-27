@@ -8,6 +8,7 @@ license.workspace = true
 base64 = { version = "0.22", optional = true }
 serde = { workspace = true, optional = true }
 serde_json.workspace = true
+log = { workspace = true }
 tokio = { workspace = true, optional = true, features = ["io-std"] }
 
 [features]

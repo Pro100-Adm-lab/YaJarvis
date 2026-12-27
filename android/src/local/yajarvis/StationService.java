@@ -121,6 +121,24 @@ public final class StationService extends Service {
             pb.environment().put("PATH", dir + ":/system/bin");
             pb.environment().put("YJ_DIR", dir.toString());
             pb.environment().put("TZ", TimeZone.getDefault().getID());
+            // DNS для musl-статических Rust-плагинов: свойства net.dns* упразднены (Android 8+),
+            // а плагин не ходит в dnsproxyd — нужен resolv.conf. APK отдаёт серверы активного
+            // интерфейса через YJ_DNS (ConnectivityManager, без android.permission.DUMP).
+            try {
+                android.net.ConnectivityManager cm = getSystemService(android.net.ConnectivityManager.class);
+                android.net.Network network = cm != null ? cm.getActiveNetwork() : null;
+                android.net.LinkProperties linkProps = network != null ? cm.getLinkProperties(network) : null;
+                List<InetAddress> servers = linkProps != null ? linkProps.getDnsServers() : null;
+                if (servers != null && !servers.isEmpty()) {
+                    StringBuilder dns = new StringBuilder();
+                    for (InetAddress address : servers) {
+                        if (dns.length() > 0) dns.append(',');
+                        dns.append(address.getHostAddress());
+                    }
+                    pb.environment().put("YJ_DNS", dns.toString());
+                }
+            } catch (Exception ignored) {
+            }
             pb.redirectError(new File("/dev/null")).redirectOutput(new File("/dev/null"));
             core = pb.start();
             core.getOutputStream().close();

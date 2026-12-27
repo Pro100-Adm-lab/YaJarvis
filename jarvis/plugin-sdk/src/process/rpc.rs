@@ -60,10 +60,15 @@ impl Peer {
             let mut calls = JoinSet::new();
             let read = async {
                 loop {
-                    let Ok(frame) = read_frame(&mut reader).await else {
-                        break;
+                    let frame = match read_frame(&mut reader).await {
+                        Ok(frame) => frame,
+                        Err(error) => {
+                            log::warn!("rpc: чтение кадра не удалось ({error}) — закрываю peer");
+                            break;
+                        }
                     };
                     let Some(id) = frame["id"].as_u64() else {
+                        log::warn!("rpc: кадр без id — закрываю peer");
                         break;
                     };
                     if frame["method"].is_string() {
@@ -104,12 +109,14 @@ impl Peer {
             let write = async {
                 while let Some(frame) = rx.recv().await {
                     if write_frame(&mut writer, &frame).await.is_err() {
+                        let size = serde_json::to_vec(&frame).map(|v| v.len()).unwrap_or_default();
+                        log::warn!("rpc: запись кадра не удалась ({size} байт) — закрываю peer");
                         break;
                     }
                 }
             };
             tokio::select! {
-                _ = link.closed() => {}
+                _ = link.closed() => { log::warn!("rpc: peer закрыт явным close()"); }
                 _ = read => {}
                 _ = write => {}
             }
