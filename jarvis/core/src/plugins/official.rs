@@ -2,6 +2,7 @@ use super::{Host, Manifest, process::Group};
 use jarvis_plugin_sdk::process::rpc::{PROTOCOL, Peer};
 use serde_json::{Map, Value, json};
 use std::{
+    os::unix::process::ExitStatusExt,
     path::Path,
     process::Stdio,
     sync::{Arc, Weak},
@@ -39,13 +40,29 @@ impl Official {
         tokio::fs::create_dir_all(&data)
             .await
             .map_err(|error| error.to_string())?;
+        #[cfg(target_os = "android")]
+        let exe = if manifest.kind == "rust" {
+            super::android_rust_plugin_exe(&exe, dir, &data)?
+        } else {
+            exe
+        };
+        let stderr_path = data.join("stderr.log");
+        if std::fs::metadata(&stderr_path).is_ok_and(|m| m.len() > 256 * 1024) {
+            let _ = std::fs::remove_file(&stderr_path);
+        }
+        let stderr_file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&stderr_path)
+            .ok();
         let (mut child, mut group) = Group::spawn(
             Command::new(crate::android_dns::plugin_exe(&exe, &data).await)
                 .current_dir(data)
                 .env_clear()
+                .envs(android_player_environment(&core_data))
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
-                .stderr(Stdio::inherit())
+                .stderr(stderr_file.map_or(Stdio::inherit(), Stdio::from))
                 .kill_on_drop(true),
         )
         .map_err(|error| format!("Не удалось запустить {}: {error}", manifest.name))?;
@@ -88,9 +105,24 @@ impl Official {
         let (done, exited) = watch::channel(false);
         let link = peer.clone();
         tokio::spawn(async move {
-            tokio::select! {
-                _ = child.wait() => {}
-                _ = link.closed() => { let _ = child.kill().await; }
+            let status = tokio::select! {
+                waited = child.wait() => waited,
+                _ = link.closed() => {
+                    log::info!("плагин {}: peer закрыт — добиваю процесс", exit_manifest.id);
+                    let _ = child.kill().await;
+                    child.wait().await
+                }
+            };
+            match &status {
+                Ok(s) => log::info!(
+                    "плагин {}: процесс завершился (code={:?}, signal={:?})",
+                    exit_manifest.id,
+                    s.code(),
+                    s.signal()
+                ),
+                Err(error) => {
+                    log::info!("плагин {}: wait err: {error}", exit_manifest.id);
+                }
             }
             group.kill();
             link.close();
@@ -155,4 +187,13 @@ impl Official {
         self.peer.close();
         let _ = self.exited.clone().wait_for(|done| *done).await;
     }
+}
+
+fn android_player_environment(core_data: &Path) -> Vec<(&'static str, std::ffi::OsString)> {
+    if !cfg!(target_os = "android") || !core_data.join("aplay").is_file() {
+        return Vec::new();
+    }
+    let mut path = core_data.as_os_str().to_os_string();
+    path.push(":/system/bin");
+    vec![("PATH", path), ("YJ_DIR",core_data.as_os_str().to_os_string())]
 }

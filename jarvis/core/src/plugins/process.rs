@@ -355,6 +355,12 @@ impl Process {
         tokio::fs::create_dir_all(&data)
             .await
             .map_err(|e| e.to_string())?;
+        #[cfg(target_os = "android")]
+        let exe = if manifest.kind == "rust" {
+            super::android_rust_plugin_exe(&exe, dir, &data)?
+        } else {
+            exe
+        };
         if manifest.api == RPC_API as i64 {
             return Self::start_rpc(manifest, exe, data, host, info, settings).await;
         }
