@@ -11,6 +11,31 @@ unsafe extern "C" {
     fn dlopen(name: *const c_char, flags: i32) -> P;
     fn dlsym(lib: P, name: *const c_char) -> P;
 }
+
+/// dlopen библиотеки quasar: сначала $JARVIS_QUASAR_LIBS (libtflite/libiconv с C API,
+/// извлечённые из APK io.sdk на Станции Макс), потом путь прошивки, потом поиск
+/// загрузчика по LD_LIBRARY_PATH. На Миди срабатывает путь прошивки, на Максе — каталог.
+fn dlopen_lib(name: &str) -> P {
+    if let Ok(dir) = std::env::var("JARVIS_QUASAR_LIBS") {
+        if !dir.is_empty() {
+            let path = std::path::Path::new(&dir).join(name);
+            if let Some(s) = path.to_str() {
+                let c = CString::new(s).unwrap();
+                let h = unsafe { dlopen(c.as_ptr(), 258) };
+                if !h.is_null() {
+                    return h;
+                }
+            }
+        }
+    }
+    let firmware = CString::new(format!("/system/vendor/quasar/libs/{name}")).unwrap();
+    let h = unsafe { dlopen(firmware.as_ptr(), 258) };
+    if !h.is_null() {
+        return h;
+    }
+    let bare = CString::new(name).unwrap();
+    unsafe { dlopen(bare.as_ptr(), 258) }
+}
 macro_rules! api {
  ($($name:ident($($arg:ty),*) -> $out:ty;)*) => {
  #[allow(non_snake_case)]
@@ -18,8 +43,8 @@ macro_rules! api {
  impl Api {
  fn load()->Self {
  unsafe {
- dlopen(c"/system/vendor/quasar/libs/libiconv.so".as_ptr(),258);
- let lib=dlopen(c"/system/vendor/quasar/libs/libtflite.so".as_ptr(),258);
+ dlopen_lib("libiconv.so");
+ let lib=dlopen_lib("libtflite.so");
 
  assert!(!lib.is_null(),"TFLite unavailable");
  Self { $($name:{

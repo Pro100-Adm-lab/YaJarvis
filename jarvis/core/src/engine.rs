@@ -5339,10 +5339,12 @@ impl Engine {
             && clip.len() >= 3200
             && raw_clip.len() == clip.len()
             && let Some(score) = self.bio.counteractivation_score(&clip, &raw_clip)
-            && score >= 0.5
         {
-            log::info!("Джарвис: активация отменена контрактивацией (score {score:.2})");
-            return None;
+            if score >= 0.5 {
+                log::info!("Джарвис: активация отменена контрактивацией (score {score:.2})");
+                return None;
+            }
+            log::info!("Джарвис: контрактивация активацию не отменила (score {score:.2})");
         }
         let mut speaker = None;
         // Сравнивать не с чем или программа недавно не смогла — не запускаем её на каждое имя.

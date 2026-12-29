@@ -20,6 +20,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <sys/system_properties.h>
 
 #define QUASAR_LIBS "/system/vendor/quasar/libs/"
 #ifndef DEFAULT_BIO_DIR
@@ -705,6 +706,19 @@ static int run_bio_pipeline(const char *bio_dir, bio_model_t *model, const int16
     return 0;
 }
 
+/* Device-bit CA-модели (perDeviceFeatureIndices в model_list.json): ro.product.model
+ * «yandexstation_2» -> «Yandex Station_2» = 47; «yandexstation» -> «Yandex Station» = 46;
+ * неизвестное устройство -> _default = 61. */
+static int ca_device_bit(void) {
+    char m[92];
+    if (__system_property_get("ro.product.model", m) <= 0) return 61;
+    for (char *p = m; *p; p++)
+        if (*p >= 'A' && *p <= 'Z') *p = (char)(*p + 32);
+    if (strstr(m, "station_2") || strstr(m, "station2")) return 47;
+    if (strstr(m, "station")) return 46;
+    return 61;
+}
+
 static int run_ca_pipeline(const char *ca_model, const int16_t *vqe_pcm, size_t vqe_n,
                            const int16_t *raw_pcm, size_t raw_n, float *out_score) {
     tf_bundle_t ca;
@@ -714,6 +728,7 @@ static int run_ca_pipeline(const char *ca_model, const int16_t *vqe_pcm, size_t 
     int32_t nd = tf_t_ndims(in0);
     int32_t feat_dim = (nd >= 1) ? tf_t_dim(in0, nd - 1) : 74;
     if (feat_dim <= 0 || feat_dim > 256) feat_dim = 74;
+    int dev_bit = ca_device_bit();
 
     float *fv = NULL, *fr = NULL;
     int nf_v = 0, nf_r = 0;
@@ -753,7 +768,7 @@ static int run_ca_pipeline(const char *ca_model, const int16_t *vqe_pcm, size_t 
         }
         float inv_n = 1.0f / (float)nf;
         for (int k = 0; k < 46 && (size_t)k < cfloats; k++) buf[k] *= inv_n;
-        if (feat_dim >= 49 && cfloats > 48) buf[48] = 1.0f; /* yandexmicro device bit */
+        if (dev_bit >= 0 && dev_bit < feat_dim && (size_t)dev_bit < cfloats) buf[dev_bit] = 1.0f; /* device bit */
     } else {
         int model_frames = (feat_dim > 0) ? (int)(cfloats / (size_t)feat_dim) : nf;
         int use_frames = nf < model_frames ? nf : model_frames;
@@ -762,7 +777,7 @@ static int run_ca_pipeline(const char *ca_model, const int16_t *vqe_pcm, size_t 
             int c0 = feat_dim < 23 ? feat_dim : 23;
             memcpy(row, fv + (size_t)t * 23, (size_t)c0 * sizeof(float));
             if (feat_dim >= 46) memcpy(row + 23, fr + (size_t)t * 23, 23 * sizeof(float));
-            if (feat_dim >= 49) row[48] = 1.0f;
+            if (dev_bit >= 0 && dev_bit < feat_dim) row[dev_bit] = 1.0f;
         }
     }
     free(fv);

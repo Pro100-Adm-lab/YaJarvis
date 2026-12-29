@@ -158,6 +158,16 @@ public final class StationService extends Service {
             copyAssetIfMissing("bio/body.tflite", new File(dir, "bio_lingware/tflite-online-ecapa-tdnn-frontend/body.tflite"));
             copyAssetIfMissing("bio/head.tflite", new File(dir, "bio_lingware/tflite-online-ecapa-tdnn-frontend/head.tflite"));
             copyAssetIfMissing("bio/config.json", new File(dir, "bio_lingware/tflite-online-ecapa-tdnn-frontend/config.json"));
+            // RNNT-распознавание: модели из assets в каталог quasar — их читает
+            // rnnt_models::installed(). Копия best-effort: если моделей ещё нет в APK
+            // (Миди не отдала), молчим и rnnt_available остаётся false.
+            File rnntDir = new File("/data/quasar/data/custom_asr_lingware_models/max/rnnt_recognizer");
+            for (String f : new String[] {"encoder_fp32_opt_pc.tflite", "decoder_fp32_opt_pc.tflite", "joint_fp32_opt_pc.tflite", "subword_dict.txt"}) {
+                try {
+                    copyAssetIfMissing("rnnt/" + f, new File(rnntDir, f));
+                } catch (IOException ignored) {
+                }
+            }
             String addr;
             try (ServerSocket s = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
                 addr = "127.0.0.1:" + s.getLocalPort();

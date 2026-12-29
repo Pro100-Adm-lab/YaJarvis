@@ -28,7 +28,10 @@ fn main() {
     // Биометрию (jarvis-bio) ядро запускает само и на Android: libtflite.so есть в прошивке.
     let bio_arm64 = is_arm64 || (is_android && target_arch == "aarch64");
     let bio_arm_or_arm64 = is_arm_or_arm64 || (is_android && target_arch == "aarch64");
-    emit_bundled_helper("bundled_rnnt", "JARVIS_RNNT_PATH", is_arm64);
+    // RNNT-распознавание ядро запускает и на Android (Станция Макс): rnnt-midi
+    // собирается под aarch64-linux-android и вкладывается в ядро так же, как jarvis-bio.
+    let rnnt_arm64 = is_arm64 || (is_android && target_arch == "aarch64");
+    emit_bundled_helper("bundled_rnnt", "JARVIS_RNNT_PATH", rnnt_arm64);
     emit_bundled_helper("bundled_mini1_pcm", "JARVIS_MINI1_PCM_PATH", is_arm_or_arm64);
     emit_bundled_helper("bundled_spotcmd_arm64", "JARVIS_SPOTCMD_ARM64_PATH", is_arm64);
     emit_bundled_helper("bundled_spotcmd_armhf", "JARVIS_SPOTCMD_ARMHF_PATH", is_arm_or_arm64);
