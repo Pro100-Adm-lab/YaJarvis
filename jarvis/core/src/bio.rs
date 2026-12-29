@@ -542,19 +542,64 @@ impl BioStore {
         self.commit(&mut current, next)
     }
 
+    /// Каталог данных, куда ensure_station_helpers положил jarvis-bio, quasar-libs и bio_lingware.
+    fn data_dir(&self) -> Option<&Path> {
+        self.bin.parent()
+    }
+
+    /// Модель контрактивации лежит в каталоге споттер-моделей прошивки.
+    fn find_ca_model(&self) -> Option<PathBuf> {
+        let roots = [
+            Path::new("/data/quasar/data/spotter_model"),
+            Path::new("/system/vendor/quasar/spotter_models"),
+        ];
+        for root in roots {
+            let Ok(entries) = std::fs::read_dir(root) else { continue };
+            for e in entries.flatten() {
+                let feat = e.path().join("counteractivation-features");
+                let Ok(files) = std::fs::read_dir(&feat) else { continue };
+                for f in files.flatten() {
+                    let p = f.path();
+                    if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("tflite")) {
+                        return Some(p);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Куда jarvis-bio смотреть на Android: libtflite с C API и модели ECAPA ядро
+    /// извлекает из APK io.sdk в data-каталог (см. ensure_io_sdk_bio). На Linux этих
+    /// каталогов нет — jarvis-bio сам берёт /system/vendor/quasar, и аргументы не добавляются.
+    fn apply_station_deps(&self, cmd: &mut Command) {
+        let Some(dir) = self.data_dir() else { return };
+        let libs = dir.join("quasar-libs");
+        if libs.join("libtflite.so").is_file() {
+            cmd.env("JARVIS_QUASAR_LIBS", &libs);
+        }
+        let bio = dir.join("bio_lingware");
+        if bio.join("tflite-online-ecapa-tdnn-frontend/body.tflite").is_file() {
+            cmd.arg("--models").arg(&bio);
+        }
+        if let Some(ca) = self.find_ca_model() {
+            cmd.arg("--ca-model").arg(ca);
+        }
+    }
+
     fn run(&self, mode: &str, input: &[u8], limit: Duration) -> Result<(Value, String), Failed> {
         let odd = |text: String| Failed { text, lasting: false, library: false };
-        let child = Command::new(&self.bin)
-            .arg(mode)
+        let mut cmd = Command::new(&self.bin);
+        cmd.arg(mode)
             .env(
                 "LD_LIBRARY_PATH",
                 crate::cmdspot::quasar_ld_library_path(std::env::var("LD_LIBRARY_PATH").ok().as_deref()),
             )
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| odd(format!("Распознаватель голоса не запустился: {e}")))?;
+            .stderr(Stdio::piped());
+        self.apply_station_deps(&mut cmd);
+        let child = cmd.spawn().map_err(|e| odd(format!("Распознаватель голоса не запустился: {e}")))?;
         let started = Instant::now();
         let out = finish(child, input, limit).ok_or_else(|| odd("Распознаватель голоса не ответил".into()))?;
         if out.status.code().is_none() && started.elapsed() < limit {

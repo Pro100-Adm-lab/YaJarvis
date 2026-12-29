@@ -1689,7 +1689,9 @@ impl Engine {
             return Err("Уже идёт запись".into());
         }
         let _recording = WakeRecording(self.clone());
-        let busy = || self.talking() || self.player.playing() || self.music.playing();
+        // Плеер в помехах записи не считаем: проба голоса часто совпадает с
+        // TTS-подсказкой панели, а эхо динамика гасит AEC микрофона.
+        let busy = || self.talking() || self.music.playing();
         if busy() {
             return Err(BUSY.into());
         }
@@ -2952,7 +2954,9 @@ impl Engine {
         if self.alarm_blocks_voice() || !self.store.wake_enabled() || self.recording_word.load(Ordering::Acquire) {
             return;
         }
-        if !crate::vqe_ctl::is_standalone_vqe() {
+        // На Android микрофон отдаёт сервис (mic.sock) и эхо гасит ядро, а не
+        // голосовой демон: слово «Алиса»/«Яндекс» должно пробуждать профиль и тут.
+        if !crate::vqe_ctl::is_standalone_vqe() && !cfg!(target_os = "android") {
             return;
         }
         let (allowed, target_profile_id, active_id) = self.store.with(|s| {

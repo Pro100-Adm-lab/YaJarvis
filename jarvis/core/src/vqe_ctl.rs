@@ -85,7 +85,7 @@ pub(crate) fn detect_station_userland(data_dir: &std::path::Path) -> Option<&'st
     }
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "android", test))]
 #[allow(dead_code)]
 fn write_executable_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
@@ -139,7 +139,7 @@ fn bundled_tap(userland: &str) -> Option<&'static [u8]> {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn bundled_bio(userland: &str) -> Option<&'static [u8]> {
     match userland {
         #[cfg(bundled_bio_armhf)]
@@ -150,7 +150,7 @@ fn bundled_bio(userland: &str) -> Option<&'static [u8]> {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) fn ensure_helper(data_dir: &std::path::Path, name: &str, userland: &str, bytes: &[u8]) {
     let target = data_dir.join(name);
     let existed = target.is_file();
@@ -220,8 +220,128 @@ pub fn ensure_station_helpers(data_dir: &std::path::Path) {
             ensure_helper(data_dir, "jarvis-bio", ul, bytes);
         }
     }
+    // Android: голосового демона и jarvisd.sh здесь нет, но биометрию ядро
+    // запускает само, а libtflite.so лежит на прошивке (/system/lib64).
+    #[cfg(target_os = "android")]
+    {
+        let ul = if std::path::Path::new("/system/bin/linker64").is_file() {
+            "arm64"
+        } else {
+            "armhf"
+        };
+        if let Some(bytes) = bundled_bio(ul) {
+            ensure_helper(data_dir, "jarvis-bio", ul, bytes);
+        }
+        // Прошивочный /system/lib64/libtflite.so — только C++ API, а jarvis-bio нужно
+        // C API; модели ECAPA тоже не на прошивке. Оба лежат в APK io.sdk — извлекаем их.
+        ensure_io_sdk_bio(data_dir, ul);
+    }
     #[cfg(not(target_os = "linux"))]
     let _ = data_dir;
+}
+
+/// APK io.sdk: ищем по known-пути, потом сканим /system/priv-app на «iosdk».
+#[cfg(target_os = "android")]
+fn io_sdk_apk() -> Option<std::path::PathBuf> {
+    let direct = std::path::Path::new("/system/priv-app/ServicesIosdk/ServicesIosdk.apk");
+    if direct.is_file() {
+        return Some(direct.to_path_buf());
+    }
+    let entries = std::fs::read_dir("/system/priv-app").ok()?;
+    for e in entries.flatten() {
+        let dir = e.path();
+        let name = e.file_name().to_string_lossy().to_lowercase();
+        if !dir.is_dir() || !name.contains("iosdk") {
+            continue;
+        }
+        if let Ok(inner) = std::fs::read_dir(&dir) {
+            for i in inner.flatten() {
+                let p = i.path();
+                if p.is_file() && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("apk")) {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Достаёт из APK io.sdk libtflite.so с C API (+ libiconv) и модели ECAPA body/head —
+/// один раз, под защитой наличия файлов. Без них jarvis-bio на Android не инференсит.
+#[cfg(target_os = "android")]
+fn ensure_io_sdk_bio(data_dir: &std::path::Path, userland: &str) {
+    let libs = data_dir.join("quasar-libs");
+    let frontend = data_dir.join("bio_lingware/tflite-online-ecapa-tdnn-frontend");
+    let lib_sub = if userland == "arm64" {
+        "lib/arm64-v8a"
+    } else {
+        "lib/armeabi-v7a"
+    };
+    let need_libs = !libs.join("libtflite.so").is_file() || !libs.join("libiconv.so").is_file();
+    let need_models = !frontend.join("body.tflite").is_file() || !frontend.join("head.tflite").is_file();
+    if !need_libs && !need_models {
+        return;
+    }
+    let Some(apk) = io_sdk_apk() else {
+        log::warn!("биометрия: APK io.sdk не найден — jarvis-bio останется без libtflite");
+        return;
+    };
+    let tmp = data_dir.join(".iosdk-extract");
+    let _ = std::fs::remove_dir_all(&tmp);
+    let mut args: Vec<String> = vec!["-o".to_string(), apk.to_string_lossy().into_owned()];
+    let mut moves: Vec<(String, std::path::PathBuf)> = Vec::new();
+    if need_libs {
+        for f in ["libtflite.so", "libiconv.so"] {
+            let entry = format!("{lib_sub}/{f}");
+            args.push(entry.clone());
+            moves.push((entry, libs.join(f)));
+        }
+    }
+    if need_models {
+        for f in ["body.tflite", "head.tflite", "config.json"] {
+            let entry = format!("assets/quark/bio_lingware/tflite-online-ecapa-tdnn-frontend/{f}");
+            args.push(entry.clone());
+            moves.push((entry, frontend.join(f)));
+        }
+    }
+    args.push("-d".to_string());
+    args.push(tmp.to_string_lossy().into_owned());
+    // busybox unzip лежит то ли в /system/bin, то ли в /vendor/xbin; -d требует готовый каталог.
+    let unzip = ["/system/bin/unzip", "/vendor/xbin/unzip", "/system/xbin/unzip", "/vendor/bin/unzip"]
+        .iter()
+        .map(|p| std::path::Path::new(*p))
+        .find(|p| p.is_file());
+    let Some(unzip) = unzip else {
+        log::warn!("биометрия: unzip не найден в прошивке");
+        return;
+    };
+    let _ = std::fs::create_dir_all(&tmp);
+    // Busybox unzip возвращает ненулевой код («invalid zip magic») даже когда всё извлёк,
+    // поэтому смотрим не на код, а на наличие извлеченных файлов.
+    match std::process::Command::new(unzip).args(&args).output() {
+        Ok(o) => {
+            let err = String::from_utf8_lossy(&o.stderr);
+            if !err.trim().is_empty() {
+                log::warn!("биометрия: unzip stderr: {}", err.trim());
+            }
+        }
+        Err(e) => log::warn!("биометрия: unzip не запустился ({unzip:?}): {e}"),
+    }
+    let _ = std::fs::create_dir_all(&libs);
+    let _ = std::fs::create_dir_all(&frontend);
+    let mut moved = 0usize;
+    for (src, dst) in moves {
+        let from = tmp.join(&src);
+        if from.is_file() && std::fs::rename(&from, &dst).is_ok() {
+            moved += 1;
+        }
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+    if moved == 0 {
+        log::warn!("биометрия: unzip из {apk:?} не дал файлов (tmp={tmp:?})");
+    } else {
+        log::warn!("биометрия: libtflite и модели ECAPA извлечены из io.sdk ({moved} файлов)");
+    }
 }
 
 #[cfg(any(unix, test))]

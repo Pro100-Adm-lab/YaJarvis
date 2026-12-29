@@ -22,6 +22,7 @@ public final class StationService extends Service {
     // во время ретраев startMicrophone() они идут параллельно. Guard — ровно один проход.
     private final java.util.concurrent.atomic.AtomicBoolean cleaned =
         new java.util.concurrent.atomic.AtomicBoolean();
+    private boolean polling;
     private java.lang.Process core;
     private StationAudio audio;
     private MediaVolume volume;
@@ -95,10 +96,45 @@ public final class StationService extends Service {
             return new JSONObject(reader.readLine());
         }
     }
+    private void copyIfMissing(File from, File to) throws IOException {
+        copyStream(new FileInputStream(from), to);
+    }
+    private void copyAssetIfMissing(String name, File to) throws IOException {
+        copyStream(getAssets().open(name), to);
+    }
+    private static void copyStream(InputStream in, File to) throws IOException {
+        if (to.isFile() && to.length() > 0)
+            return;
+        File parent = to.getParentFile();
+        if (parent != null)
+            parent.mkdirs();
+        try (InputStream src = in; FileOutputStream out = new FileOutputStream(to)) {
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = src.read(buf)) > 0) out.write(buf, 0, n);
+        }
+    }
     private void boot() {
         String step = "подготовка";
+        boolean retry = core != null || audio != null;
         try {
             File dir = getFilesDir();
+            if (retry) {
+                // Повторный запуск после падения ядра: освобождаем микрофон и сокеты.
+                ready = false;
+                if (wake != null)
+                    wake.interrupt();
+                if (audio != null)
+                    audio.close();
+                if (core != null)
+                    core.destroyForcibly();
+                if (volume != null)
+                    volume.close();
+                audio = null;
+                wake = null;
+                core = null;
+                volume = null;
+            }
             volume = new MediaVolume(this);
             String libs = getApplicationInfo().nativeLibraryDir;
             File link = new File(dir, "aplay");
@@ -114,6 +150,14 @@ public final class StationService extends Service {
                     while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
                 }
             }
+            // Биометрия: libtflite/libiconv система уже распаковала в nativeLibraryDir,
+            // модели ECAPA лежат в assets; jarvis-bio ищет их в files/ (busybox unzip
+            // от имени приложения ничего не извлекает, поэтому копия здесь).
+            copyIfMissing(new File(libs, "libtflite.so"), new File(dir, "quasar-libs/libtflite.so"));
+            copyIfMissing(new File(libs, "libiconv.so"), new File(dir, "quasar-libs/libiconv.so"));
+            copyAssetIfMissing("bio/body.tflite", new File(dir, "bio_lingware/tflite-online-ecapa-tdnn-frontend/body.tflite"));
+            copyAssetIfMissing("bio/head.tflite", new File(dir, "bio_lingware/tflite-online-ecapa-tdnn-frontend/head.tflite"));
+            copyAssetIfMissing("bio/config.json", new File(dir, "bio_lingware/tflite-online-ecapa-tdnn-frontend/config.json"));
             String addr;
             try (ServerSocket s = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
                 addr = "127.0.0.1:" + s.getLocalPort();
@@ -144,9 +188,23 @@ public final class StationService extends Service {
                 }
             } catch (Exception ignored) {
             }
+            // Сторож ядра пишет отметки и порт панели рядом с этим файлом.
+            pb.environment().put("JARVIS_READY_PATH", new File(dir, "ready").toString());
             pb.redirectError(new File("/dev/null")).redirectOutput(new File("/dev/null"));
             core = pb.start();
             core.getOutputStream().close();
+            // Сторож ядра: если оно умерло само (сторож, паника) — поднимаем заново,
+            // не дожидаясь, пока poll по пяти провалам похоронит весь сервис.
+            final java.lang.Process me = core;
+            new Thread(() -> {
+                try {
+                    me.waitFor();
+                } catch (InterruptedException stopped) {
+                    return;
+                }
+                if (!closed && core == me)
+                    worker.execute(this::boot);
+            }, "YaJarvis supervise").start();
             step = "запуск сервера";
             for (int i = 0; i < 80; i++) {
                 if (!core.isAlive())
@@ -187,7 +245,10 @@ public final class StationService extends Service {
             wake.start();
             ready = true;
             getSystemService(NotificationManager.class).cancel(BootReceiver.NOTICE);
-            worker.scheduleWithFixedDelay(this::poll, 0, 300, TimeUnit.MILLISECONDS);
+            if (!polling) {
+                polling = true;
+                worker.scheduleWithFixedDelay(this::poll, 0, 300, TimeUnit.MILLISECONDS);
+            }
         } catch (Exception ex) {
             if (!closed)
                 fail(step, ex);
@@ -199,7 +260,9 @@ public final class StationService extends Service {
     // После перезапуска io.sdk (Алиса) может ещё не захватить микрофон: гейт
     // MaxSwitch отвечает «microphone not released» и раньше ядро умирало вместе
     // с сервисом. Даём несколько попыток с паузой вместо немедленной остановки.
-    private static final int MIC_ATTEMPTS = 12;
+    // Ступор рекордера io.sdk (Алиса) после перезапусков живёт минуту и больше:
+    // 40 попыток по 2 с, чтобы ядро не хоронилось раньше выздоровления микрофона.
+    private static final int MIC_ATTEMPTS = 40;
     private void startMicrophone() throws Exception {
         Exception failure = null;
         for (int attempt = 1; attempt <= MIC_ATTEMPTS; attempt++) {
@@ -227,7 +290,11 @@ public final class StationService extends Service {
     private void fail(String step, Exception ex) {
         status = "Ошибка · " + step + " (" + ex.getClass().getSimpleName() + ")";
         android.util.Log.e("YaStation", status + (ex instanceof IOException ? " " + ex.getMessage() : ""));
-        ui.post(this::stopSelf);
+        if (closed)
+            return;
+        if (core == null || core.isAlive())
+            ui.post(this::stopSelf);
+        // Мёртвое ядро поднимет поток-наблюдатель, сервис не глушим.
     }
     private void activate(boolean manual) {
         try {
