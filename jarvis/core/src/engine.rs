@@ -3990,7 +3990,8 @@ impl Engine {
         if by_word {
             self.start_phrase_spot(phrase_audio(&clip), epoch, &wake_phrase, unsure);
         }
-        let raw_clip = if by_word { self.raw_mic.recent(clip.len()) } else { vec![] };
+        // «Android» — Vosk-голос: сырой клип нужен контрактивации, как и по слову.
+        let raw_clip = if by_word || source == "Android" { self.raw_mic.recent(clip.len()) } else { vec![] };
         // как у Алисы: услышал слово — сразу кольцо и разговор; проверка имени расшифровкой — по галочке
         let sure = !unsure || !self.store.with(|s| s.profiles.iter().any(|p| p.id == resolved_profile_id && hears_name(p)));
         if sure && opening.is_none() {
@@ -5339,7 +5340,8 @@ impl Engine {
             .and_then(|id| s.profiles.iter().find(|p| p.id == id).cloned())
             .unwrap_or_else(|| s.active_profile());
         let mut profile = ConversationProfile::new(initial_profile);
-        if by_word
+        // Vosk-голос («Android») тоже проходит контрактивацию, не только by_word.
+        if (by_word || source == "Android")
             && s.counteractivation_enabled
             && self.bio.available()
             && clip.len() >= 3200
