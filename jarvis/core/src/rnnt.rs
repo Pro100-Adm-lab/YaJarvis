@@ -14,6 +14,7 @@ const TFLITE_DIRS: &[&str] = &[
     "/system/vendor/quasar/libs",
     "/system/vendor/quasar/lib",
     "/system/vendor/lib",
+    "/system/lib64",
     "/usr/lib",
 ];
 
@@ -29,8 +30,10 @@ pub fn find_tflite_dir() -> Option<&'static str> {
 }
 
 pub fn available() -> bool {
+    // На Linux rnnt-midi — 32-битный (armhf) и ему нужен ld-linux-armhf; на Android
+    // (Станция Макс) он собирается под aarch64 и работает нативно, загрузчика нет.
     cfg!(bundled_rnnt)
-        && Path::new("/lib/ld-linux-armhf.so.3").is_file()
+        && (Path::new("/lib/ld-linux-armhf.so.3").is_file() || cfg!(target_os = "android"))
         && find_tflite_dir().is_some()
         && rnnt_models::installed().is_some()
 }
@@ -67,9 +70,15 @@ fn spawn(data: &Path, model: PathBuf) -> Option<Worker> {
         Some(dir) if dir != "/system/vendor/quasar/libs" => format!("{dir}:/system/vendor/quasar/libs"),
         _ => "/system/vendor/quasar/libs".to_string(),
     };
-    let mut child = Command::new(path)
-        .arg("--stream")
-        .env("LD_LIBRARY_PATH", ld_path)
+    let mut cmd = Command::new(path);
+    cmd.arg("--stream").env("LD_LIBRARY_PATH", ld_path);
+    // На Максе libtflite/libiconv с C API лежат в files/quasar-libs (извлечены из APK
+    // io.sdk); rnnt-midi берёт их через JARVIS_QUASAR_LIBS — так же, как jarvis-bio.
+    let qlibs = data.join("quasar-libs");
+    if qlibs.join("libtflite.so").is_file() {
+        cmd.env("JARVIS_QUASAR_LIBS", &qlibs);
+    }
+    let mut child = cmd
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
         .kill_on_drop(true).spawn().ok()?;
     let output = BufReader::new(child.stdout.take()?);

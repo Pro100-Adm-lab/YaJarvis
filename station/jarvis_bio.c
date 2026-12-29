@@ -20,22 +20,16 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#ifdef __ANDROID__
 #include <sys/system_properties.h>
-#endif
 
 #define QUASAR_LIBS "/system/vendor/quasar/libs/"
 #ifndef DEFAULT_BIO_DIR
 #define DEFAULT_BIO_DIR "/system/vendor/quasar/bio_lingware"
 #endif
-#define ANDROID_BIO_DIR "/data/data/com.yandex.io.sdk/files/system/bio_lingware"
 /* Сюда Алиса скачивает модель поновее, в папку со случайным именем. */
 #ifndef CUSTOM_BIO_DIR
 #define CUSTOM_BIO_DIR "/data/quasar/data/custom_bio_lingware"
 #endif
-#define ANDROID_CUSTOM_BIO_DIR "/data/data/com.yandex.io.sdk/files/data/data/custom_bio_lingware"
-#define ANDROID_SPOTTER_ROOT "/data/data/com.yandex.io.sdk/files/data/data/spotter_model"
-#define ANDROID_CA_FALLBACK "/data/data/com.yandex.io.sdk/files/system/spotter_models/counteractivation/counteractivation-features/local-ab1-tiny-husky-53.tflite"
 #define FRONTEND "/tflite-online-ecapa-tdnn-frontend"
 #define DEFAULT_CA_MODEL "/system/vendor/quasar/spotter_models/counteractivation/counteractivation-features/local-ab1-tiny-husky-53.tflite"
 
@@ -275,17 +269,17 @@ static int has_models(const char *dir) {
 }
 
 /* Самая новая модель из скачанных Алисой. */
-static void newest_custom_in(const char *root, char *dir, size_t cap) {
+static void newest_custom(char *dir, size_t cap) {
     dir[0] = '\0';
-    DIR *d = opendir(root);
+    DIR *d = opendir(CUSTOM_BIO_DIR);
     if (!d) return;
     time_t newest = 0;
     struct dirent *e;
     while ((e = readdir(d)) != NULL) {
         char p[400];
         struct stat st;
-        if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0) continue;
-        if (snprintf(p, sizeof(p), "%s/%s", root, e->d_name) >= (int)sizeof(p)) continue;
+        if (strcmp(e->d_name, "..") == 0) continue;
+        if (snprintf(p, sizeof(p), "%s/%s", CUSTOM_BIO_DIR, e->d_name) >= (int)sizeof(p)) continue;
         if (!has_models(p) || stat(p, &st) != 0 || (dir[0] && st.st_mtime <= newest)) continue;
         newest = st.st_mtime;
         snprintf(dir, cap, "%s", p);
@@ -293,153 +287,25 @@ static void newest_custom_in(const char *root, char *dir, size_t cap) {
     closedir(d);
 }
 
-static void resolve_ca_model(const char *explicit_path, char *out_path, size_t cap) {
-    if (explicit_path && *explicit_path) {
-        snprintf(out_path, cap, "%s", explicit_path);
-        return;
-    }
-    if (access(DEFAULT_CA_MODEL, R_OK) == 0) {
-        snprintf(out_path, cap, "%s", DEFAULT_CA_MODEL);
-        return;
-    }
-    if (own_dir[0]) {
-        char own_ca[512];
-        snprintf(own_ca, sizeof(own_ca), "%.450s/counteractivation.tflite", own_dir);
-        if (access(own_ca, R_OK) == 0) {
-            snprintf(out_path, cap, "%s", own_ca);
-            return;
-        }
-    }
-    DIR *d = opendir(ANDROID_SPOTTER_ROOT);
-    if (d) {
-        char best[512] = "";
-        time_t newest = 0;
-        struct dirent *e;
-        while ((e = readdir(d)) != NULL) {
-            if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0) continue;
-            char feat_dir[440];
-            if (snprintf(feat_dir, sizeof(feat_dir), "%s/%s/counteractivation-features", ANDROID_SPOTTER_ROOT, e->d_name) >= (int)sizeof(feat_dir)) {
-                continue;
-            }
-            char cand[512];
-            struct stat st;
-            snprintf(cand, sizeof(cand), "%s/local-ab1-tiny-husky-53.tflite", feat_dir);
-            if (access(cand, R_OK) == 0 && stat(cand, &st) == 0) {
-                if (!best[0] || st.st_mtime > newest) {
-                    newest = st.st_mtime;
-                    snprintf(best, sizeof(best), "%s", cand);
-                }
-                continue;
-            }
-            DIR *fd = opendir(feat_dir);
-            if (!fd) continue;
-            struct dirent *fe;
-            while ((fe = readdir(fd)) != NULL) {
-                size_t len = strlen(fe->d_name);
-                if (len < 7 || strcmp(fe->d_name + len - 7, ".tflite") != 0) continue;
-                if (snprintf(cand, sizeof(cand), "%s/%s", feat_dir, fe->d_name) >= (int)sizeof(cand)) continue;
-                if (access(cand, R_OK) == 0 && stat(cand, &st) == 0 && (!best[0] || st.st_mtime > newest)) {
-                    newest = st.st_mtime;
-                    snprintf(best, sizeof(best), "%s", cand);
-                }
-            }
-            closedir(fd);
-        }
-        closedir(d);
-        if (best[0]) {
-            snprintf(out_path, cap, "%s", best);
-            return;
-        }
-    }
-    if (access(ANDROID_CA_FALLBACK, R_OK) == 0) {
-        snprintf(out_path, cap, "%s", ANDROID_CA_FALLBACK);
-        return;
-    }
-    snprintf(out_path, cap, "%s", DEFAULT_CA_MODEL);
-}
-
-static int ca_device_bit(void) {
-    char model[128] = "";
-#ifdef __ANDROID__
-    const char *props[] = {"ro.product.model", "ro.yndx.quasar.platform", "ro.product.device", NULL};
-    for (int i = 0; props[i] && !model[0]; i++) {
-        if (__system_property_get(props[i], model) <= 0) model[0] = '\0';
-    }
-#else
-    const char *env_dev = getenv("JARVIS_DEVICE_TYPE");
-    if (env_dev && *env_dev) {
-        snprintf(model, sizeof(model), "%s", env_dev);
-    } else {
-        FILE *f = fopen("/system/vendor/quasar/quasar.cfg", "rb");
-        if (f) {
-            char cfg[8192];
-            size_t n = fread(cfg, 1, sizeof(cfg) - 1, f);
-            fclose(f);
-            cfg[n] = '\0';
-            const char *v = json_value(cfg, "deviceType");
-            if (v && *v == '"') {
-                size_t k = 0;
-                for (v++; *v && *v != '"' && k + 1 < sizeof(model); v++) model[k++] = *v;
-                model[k] = '\0';
-            }
-        }
-    }
-#endif
-    for (char *p = model; *p; p++) *p = (char)tolower((unsigned char)*p);
-    /* Порядок от длинных имён к коротким, чтобы yandexstation_2 / yandexmini_2 не совпали с префиксом. */
-    static const struct { const char *name; int bit; } MAP[] = {
-        {"yandexstation_2", 47},
-        {"yandexstation", 46},
-        {"yandexmicro", 48},
-        {"yandexmidi", 49},
-        {"yandexmini_2", 51},
-        {"yandexmini", 50},
-        {"cucumber", 52},
-        {"magritte", 53},
-        {"chiron", 54},
-        {"plum", 55},
-        {"monet", 56},
-        {"bergamot", 57},
-        {"mango", 58},
-        {"pickle", 59},
-        {"malevich", 60},
-        {NULL, 0},
-    };
-    if (model[0]) {
-        for (int i = 0; MAP[i].name; i++) {
-            if (strncmp(model, MAP[i].name, strlen(MAP[i].name)) == 0) {
-                return MAP[i].bit;
-            }
-        }
-    }
-#ifdef __ANDROID__
-    return 61; /* _default в model_list.json */
-#else
-    return 48;
-#endif
-}
-
 /* Открыть первую подходящую модель: владельца, прошивки, скачанную Алисой. На колонке, где всё работало,
  * папки владельца нет, и модель остаётся прежней.
  * 0 — открыта, -2 — подходящей нет, -7 — не хватило памяти: другую модель из-за этого не берём. */
 static int open_models(const char *only, bio_model_t *m, tf_bundle_t *body, tf_bundle_t *head) {
-    char dirs[5][400] = {{0}};
+    char dirs[3][400] = {{0}};
     char why[600] = "";
     int count = 1;
     if (only) {
         snprintf(dirs[0], sizeof(dirs[0]), "%s", only);
     } else {
-        count = 5;
+        count = 3;
         if (own_dir[0]) snprintf(dirs[0], sizeof(dirs[0]), "%.380s/bio_lingware", own_dir);
         snprintf(dirs[1], sizeof(dirs[1]), "%s", DEFAULT_BIO_DIR);
-        snprintf(dirs[2], sizeof(dirs[2]), "%s", ANDROID_BIO_DIR);
-        newest_custom_in(CUSTOM_BIO_DIR, dirs[3], sizeof(dirs[3]));
-        newest_custom_in(ANDROID_CUSTOM_BIO_DIR, dirs[4], sizeof(dirs[4]));
+        newest_custom(dirs[2], sizeof(dirs[2]));
     }
     for (int i = 0; i < count; i++) {
         const char *dir = dirs[i], *reason = NULL;
         if (!dir[0] || !has_models(dir)) continue;
-        int stock = strcmp(dir, DEFAULT_BIO_DIR) == 0 || strcmp(dir, ANDROID_BIO_DIR) == 0;
+        int stock = strcmp(dir, DEFAULT_BIO_DIR) == 0;
         if (!only && !stock && !frames_fit(dir)) {
             reason = "рассчитана на другие кадры";
         } else {
@@ -840,6 +706,19 @@ static int run_bio_pipeline(const char *bio_dir, bio_model_t *model, const int16
     return 0;
 }
 
+/* Device-bit CA-модели (perDeviceFeatureIndices в model_list.json): ro.product.model
+ * «yandexstation_2» -> «Yandex Station_2» = 47; «yandexstation» -> «Yandex Station» = 46;
+ * неизвестное устройство -> _default = 61. */
+static int ca_device_bit(void) {
+    char m[92];
+    if (__system_property_get("ro.product.model", m) <= 0) return 61;
+    for (char *p = m; *p; p++)
+        if (*p >= 'A' && *p <= 'Z') *p = (char)(*p + 32);
+    if (strstr(m, "station_2") || strstr(m, "station2")) return 47;
+    if (strstr(m, "station")) return 46;
+    return 61;
+}
+
 static int run_ca_pipeline(const char *ca_model, const int16_t *vqe_pcm, size_t vqe_n,
                            const int16_t *raw_pcm, size_t raw_n, float *out_score) {
     tf_bundle_t ca;
@@ -849,6 +728,7 @@ static int run_ca_pipeline(const char *ca_model, const int16_t *vqe_pcm, size_t 
     int32_t nd = tf_t_ndims(in0);
     int32_t feat_dim = (nd >= 1) ? tf_t_dim(in0, nd - 1) : 74;
     if (feat_dim <= 0 || feat_dim > 256) feat_dim = 74;
+    int dev_bit = ca_device_bit();
 
     float *fv = NULL, *fr = NULL;
     int nf_v = 0, nf_r = 0;
@@ -874,7 +754,6 @@ static int run_ca_pipeline(const char *ca_model, const int16_t *vqe_pcm, size_t 
         tf_bundle_free(&ca);
         return -2;
     }
-    int dev_bit = ca_device_bit();
     if (nd == 2 && tf_t_dim(in0, 0) == 1 && nf > 0) {
         /* Векторный вход [1, 74]: усредняем Fbank кадров по omni[0..23] и raw[23..46]. */
         for (int t = 0; t < nf; t++) {
@@ -889,7 +768,7 @@ static int run_ca_pipeline(const char *ca_model, const int16_t *vqe_pcm, size_t 
         }
         float inv_n = 1.0f / (float)nf;
         for (int k = 0; k < 46 && (size_t)k < cfloats; k++) buf[k] *= inv_n;
-        if (dev_bit >= 46 && dev_bit < feat_dim && (size_t)dev_bit < cfloats) buf[dev_bit] = 1.0f;
+        if (dev_bit >= 0 && dev_bit < feat_dim && (size_t)dev_bit < cfloats) buf[dev_bit] = 1.0f; /* device bit */
     } else {
         int model_frames = (feat_dim > 0) ? (int)(cfloats / (size_t)feat_dim) : nf;
         int use_frames = nf < model_frames ? nf : model_frames;
@@ -898,9 +777,7 @@ static int run_ca_pipeline(const char *ca_model, const int16_t *vqe_pcm, size_t 
             int c0 = feat_dim < 23 ? feat_dim : 23;
             memcpy(row, fv + (size_t)t * 23, (size_t)c0 * sizeof(float));
             if (feat_dim >= 46) memcpy(row + 23, fr + (size_t)t * 23, 23 * sizeof(float));
-            if (dev_bit >= 46 && dev_bit < feat_dim && ((size_t)t * (size_t)feat_dim + (size_t)dev_bit) < cfloats) {
-                row[dev_bit] = 1.0f;
-            }
+            if (dev_bit >= 0 && dev_bit < feat_dim) row[dev_bit] = 1.0f;
         }
     }
     free(fv);
@@ -1007,8 +884,7 @@ static int do_selftest(const char *bio_dir, const char *ca_model) {
 
 int main(int argc, char **argv) {
     const char *bio_dir = NULL;
-    const char *ca_model_arg = NULL;
-    char ca_model[512];
+    const char *ca_model = DEFAULT_CA_MODEL;
     const char *ca_raw_path = NULL;
     int mode_bio = 0, mode_ca = 0, mode_selftest = 0;
 
@@ -1020,7 +896,7 @@ int main(int argc, char **argv) {
             if (i + 1 < argc && argv[i + 1][0] != '-') ca_raw_path = argv[++i];
         }
         else if (strcmp(argv[i], "--models") == 0 && i + 1 < argc) bio_dir = argv[++i];
-        else if (strcmp(argv[i], "--ca-model") == 0 && i + 1 < argc) ca_model_arg = argv[++i];
+        else if (strcmp(argv[i], "--ca-model") == 0 && i + 1 < argc) ca_model = argv[++i];
     }
 
     if (!mode_selftest && !mode_bio && !mode_ca) {
@@ -1033,7 +909,6 @@ int main(int argc, char **argv) {
     if (!out) return 1;
     dup2(STDERR_FILENO, STDOUT_FILENO);
     find_own_dir();
-    resolve_ca_model(ca_model_arg, ca_model, sizeof(ca_model));
     if (load_tflite() != 0) return 2;
     if (mode_selftest) return do_selftest(bio_dir, ca_model);
 
