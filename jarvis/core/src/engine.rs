@@ -2297,6 +2297,12 @@ impl Engine {
                         let reply_ready = reply_settled(st.playback_started_at, st.playback_ends_at, now);
                         (st.live.clone(), st.busy, playback, holding, before_wake, reply_ready)
                     };
+                    // Макс не имеет vqe_tap: raw_mic.sock нечем кормить, поэтому
+                    // контрактивация и акустика комнаты получают тот же сырой поток,
+                    // что и кольцо. На Миди сокет кормит vqe_tap — не дублируем.
+                    if !e.raw_mic.socket_fed() {
+                        e.raw_mic.push(&raw);
+                    }
                     let boost_db = e.store.mic_boost_db();
                     let called = *e.called.lock().unwrap();
                     let behind = raw.received_at.elapsed();
