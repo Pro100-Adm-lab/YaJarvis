@@ -17,6 +17,10 @@ public final class StationService extends Service {
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final ScheduledExecutorService worker = Executors.newSingleThreadScheduledExecutor();
     private volatile boolean closed;
+    // clean() вызывают и onDestroy() (UI-поток), и finally boot()-потока: при остановке
+    // во время ретраев startMicrophone() они идут параллельно. Guard — ровно один проход.
+    private final java.util.concurrent.atomic.AtomicBoolean cleaned =
+        new java.util.concurrent.atomic.AtomicBoolean();
     private java.lang.Process core;
     private StationAudio audio;
     private MediaVolume volume;
@@ -178,7 +182,7 @@ public final class StationService extends Service {
                         });
                 });
             audio.onPcm = wake::accept;
-            audio.start();
+            startMicrophone();
             wake.start();
             ready = true;
             getSystemService(NotificationManager.class).cancel(BootReceiver.NOTICE);
@@ -190,6 +194,34 @@ public final class StationService extends Service {
             if (closed)
                 clean();
         }
+    }
+    // После перезапуска io.sdk (Алиса) может ещё не захватить микрофон: гейт
+    // MaxSwitch отвечает «microphone not released» и раньше ядро умирало вместе
+    // с сервисом. Даём несколько попыток с паузой вместо немедленной остановки.
+    private static final int MIC_ATTEMPTS = 12;
+    private void startMicrophone() throws Exception {
+        Exception failure = null;
+        for (int attempt = 1; attempt <= MIC_ATTEMPTS; attempt++) {
+            try {
+                audio.start();
+                if (attempt > 1)
+                    android.util.Log.i("YaStation", "микрофон захвачен с попытки " + attempt);
+                return;
+            } catch (Exception e) {
+                failure = e;
+                if (attempt >= MIC_ATTEMPTS || closed)
+                    break;
+                android.util.Log.w("YaStation", "микрофон не готов (" + attempt + "/"
+                    + MIC_ATTEMPTS + "): " + e.getClass().getSimpleName());
+                try {
+                    Thread.sleep(2000);
+                } catch (InterruptedException stopped) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
+        }
+        throw failure;
     }
     private void fail(String step, Exception ex) {
         status = "Ошибка · " + step + " (" + ex.getClass().getSimpleName() + ")";
@@ -392,6 +424,8 @@ public final class StationService extends Service {
         }
     }
     private void clean() {
+        if (!cleaned.compareAndSet(false, true))
+            return;
         if (wake != null)
             wake.interrupt();
         if (audio != null)

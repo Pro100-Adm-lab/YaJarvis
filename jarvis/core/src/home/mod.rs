@@ -319,10 +319,14 @@ impl Home {
             for attempt in 0..30 {
                 let Some(h) = w.upgrade() else { return };
                 if zigbee::alice_owns_radio() {
-                    *h.zigbee_note.lock().unwrap() = "Модулем Zigbee пользуется Алиса. Жду, пока она остановится.".into();
-                    drop(h);
-                    std::thread::sleep(Duration::from_secs(10));
-                    continue;
+                    if zigbee::alice_firmware_running() {
+                        *h.zigbee_note.lock().unwrap() = "Модулем Zigbee пользуется Алиса. Жду, пока она остановится.".into();
+                        drop(h);
+                        std::thread::sleep(Duration::from_secs(10));
+                        continue;
+                    }
+                    // Держит io.sdk (не прошивка maind) — координатор сам поставит его на паузу
+                    // в open(). На станции io.sdk жив всегда (no_alice-режим), поэтому не блокируем.
                 }
                 let sink: Weak<dyn zigbee::Sink> = w.clone();
                 match Coordinator::open(sink) {

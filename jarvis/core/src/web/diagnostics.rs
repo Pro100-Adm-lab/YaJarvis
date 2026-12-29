@@ -28,10 +28,14 @@ pub(crate) fn log_path(data_dir: &Path, source: &str) -> PathBuf {
         _ => {
             let standard = Path::new("/tmp/jarvisd/jarvisd.log");
             if standard.exists() {
-                standard.to_path_buf()
-            } else {
-                data_dir.join("jarvisd.log")
+                return standard.to_path_buf();
             }
+            let legacy = data_dir.join("jarvisd.log");
+            if legacy.exists() {
+                return legacy;
+            }
+            // На колонке журнал ядра ведёт logkeep: data_dir/journal/jarvis.log.
+            data_dir.join("journal").join("jarvis.log")
         }
     }
 }

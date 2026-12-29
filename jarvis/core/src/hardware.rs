@@ -19,6 +19,20 @@ pub fn station_model() -> &'static Model {
                 Some(rest[..rest.find('"')?].to_string())
             })
             .unwrap_or_default();
+        // У Макса нет deviceType в quasar.cfg, а build.prop — 0600 root:root (из APK без
+        // root не читается). Надёжнее getprop: штатно работает без root и без avc: denied.
+        // На Linux getprop нет — фолбэк на build.prop.
+        let product = if product.is_empty() {
+            getprop_model()
+                .or_else(|| {
+                    ["/system/build.prop", "/vendor/build.prop", "/odm/build.prop", "/product/build.prop"]
+                        .iter()
+                        .find_map(|p| build_prop_model(&read(p)))
+                })
+                .unwrap_or_default()
+        } else {
+            product
+        };
         detect(
             &read("/proc/device-tree/compatible"),
             &read("/proc/device-tree/amlogic-dt-id"),
@@ -26,6 +40,38 @@ pub fn station_model() -> &'static Model {
             &read("/proc/device-tree/model"),
         )
     })
+}
+
+/// `ro.product.model=` из build.prop (напр. «yandexstation_2» у Макса).
+fn build_prop_model(cfg: &str) -> Option<String> {
+    cfg.lines()
+        .find_map(|l| l.strip_prefix("ro.product.model=").map(|v| v.trim().to_string()))
+        .filter(|v| !v.is_empty())
+}
+
+/// `getprop <key>` — системные свойства читаются без root (в отличие от build.prop
+/// 0600 root:root). На Linux getprop нет — Команда падает, возвращаем None.
+fn getprop(key: &str) -> Option<String> {
+    let out = std::process::Command::new("/system/bin/getprop").arg(key).output().ok()?;
+    let v = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!v.is_empty()).then_some(v)
+}
+
+/// Модель колонки через getprop: на Станции Макс ro.product.model, ro.product.device
+/// и ro.yndx.quasar.platform все дают «yandexstation_2». Берём первое непустое.
+fn getprop_model() -> Option<String> {
+    ["ro.product.model", "ro.product.device", "ro.yndx.quasar.platform"]
+        .iter()
+        .find_map(|k| getprop(k))
+}
+
+#[test]
+fn build_prop_model_reads_ro_product_model() {
+    assert_eq!(
+        build_prop_model("ro.product.model=yandexstation_2\nro.product.name=yandexstation_2"),
+        Some("yandexstation_2".to_string())
+    );
+    assert_eq!(build_prop_model("ro.product.name=x"), None);
 }
 
 /// Use only a percentage actually published by the battery driver. Never

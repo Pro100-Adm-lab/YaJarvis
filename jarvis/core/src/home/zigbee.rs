@@ -1,6 +1,7 @@
-//! Свой координатор Zigbee на модуле Telink колонки Midi. Работает, только когда Алиса выключена:
-//! тогда maind остановлен и порт модуля свободен. Сеть (ключ, PAN) живёт в самом модуле — не трогаем её,
-//! если она уже собрана.
+//! Свой координатор Zigbee на модуле Telink. На Миди модуль сидит на ttyS2 и работает, когда Алиса
+//! выключена (maind остановлен, порт свободен); на Максе — на ttyS4, а порт занимает io.sdk, которого
+//! ставим на паузу (SIGSTOP) и снимаем с паузы при остановке координатора. Сеть (ключ, PAN) живёт в
+//! самом модуле — не трогаем её, если она уже собрана.
 //! На Станции 2 для связи с модулем Zigbee используется ASH/EZSP.
 
 mod station2;
@@ -21,6 +22,8 @@ use std::{
 };
 
 pub const TTY: &str = "/dev/ttyS2";
+/// Станция Макс вешает тот же модуль на другой UART.
+pub const TTY_MAX: &str = "/dev/ttyS4";
 const GPIO_RESET: &str = "/sys/devices/platform/zigbee/zb-reset/value";
 
 const TTY_STATION2: &str = "/dev/ttyS3";
@@ -41,21 +44,101 @@ pub fn is_station2() -> bool {
     crate::hardware::station_model().id == "station2"
 }
 
-/// Модуль Zigbee есть на этой колонке.
-pub fn hardware_present() -> bool {
-    if is_station2() {
-        return cfg!(target_os = "linux") && std::path::Path::new(TTY_STATION2).exists();
+/// К какому UART подключён модуль Telink: Миди — ttyS2, Макс — ttyS4. У Макса порт
+/// выбираем по модели, а не по наличию устройства: на стоковой прошивке ttyS2 может
+/// существовать и обманывать existence-проверку (у Станции 2 свой ttyS3 — см. open()).
+pub fn zigbee_tty() -> &'static str {
+    if crate::hardware::station_model().id == "max" && std::path::Path::new(TTY_MAX).exists() {
+        TTY_MAX
+    } else if std::path::Path::new(TTY).exists() {
+        TTY
+    } else if std::path::Path::new(TTY_MAX).exists() {
+        TTY_MAX
+    } else {
+        TTY
     }
-    std::path::Path::new(GPIO_RESET).exists() && std::path::Path::new(TTY).exists()
 }
 
-/// Прошивка Алисы (maind) держит модуль — тогда наш координатор не запускаем.
+/// Модуль Zigbee есть на этой колонке.
+pub fn hardware_present() -> bool {
+    if is_station2() && std::path::Path::new(TTY_STATION2).exists() {
+        return cfg!(target_os = "linux");
+    }
+    std::path::Path::new(GPIO_RESET).exists()
+        && (std::path::Path::new(TTY).exists() || std::path::Path::new(TTY_MAX).exists())
+}
+
+/// comm процессов из /proc (pid-каталоги). При hidepid=2 чужой /proc/<pid>/fd не читается,
+/// а comm читается — поэтому детекция по comm годится как запасной путь.
+fn radio_comms() -> Vec<String> {
+    let Ok(dir) = std::fs::read_dir("/proc") else { return vec![] };
+    dir.flatten().filter_map(|e| {
+        let name = e.file_name();
+        let is_pid = name
+            .to_str()
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+        if !is_pid {
+            return None;
+        }
+        std::fs::read_to_string(e.path().join("comm")).ok().map(|c| c.trim().to_string())
+    }).collect()
+}
+
+/// Модуль держит Алиса: прошивка maind или системный io.sdk (на Максе io.sdk жив всегда,
+/// даже в no_alice-режиме; его comm — m.yandex.io.sdk). Гейт в home/mod.rs ждёт только
+/// maind — io.sdk координатор сам ставит на паузу в open().
 pub fn alice_owns_radio() -> bool {
-    let Ok(dir) = std::fs::read_dir("/proc") else { return false };
-    dir.flatten().any(|e| {
-        e.file_name().to_str().is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()))
-            && std::fs::read_to_string(e.path().join("comm")).is_ok_and(|c| c.trim() == "maind")
-    })
+    radio_comms().iter().any(|c| c == "maind" || c.ends_with("io.sdk"))
+}
+
+/// Запущена ли прошивка Алисы (maind) — тогда модуль занят прошивкой и координатор ждёт.
+/// io.sdk в одиночку не блокирует.
+pub fn alice_firmware_running() -> bool {
+    radio_comms().iter().any(|c| c == "maind")
+}
+
+/// Кто держит Zigbee-UART открытым. На Максе это io.sdk — он же и читает порт, поэтому без паузы
+/// координатор не получает ни байта. На Миди порт свободен, когда Алиса выключена, и список пуст.
+#[cfg(unix)]
+fn uart_holders(tty: &str) -> Vec<i32> {
+    let me = std::process::id() as i32;
+    let Ok(dir) = std::fs::read_dir("/proc") else { return vec![] };
+    let mut pids = vec![];
+    for e in dir.flatten() {
+        let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<i32>().ok()) else { continue };
+        if pid == me {
+            continue;
+        }
+        // Точная детекция — по симлинку на tty в /proc/<pid>/fd. При hidepid=2 чужой fd не
+        // читается, и тогда фолбэк по comm: модуль держат maind или io.sdk.
+        let holds = match std::fs::read_dir(e.path().join("fd")) {
+            Ok(fds) => fds
+                .flatten()
+                .any(|fd| std::fs::read_link(fd.path()).is_ok_and(|t| t.to_string_lossy().ends_with(tty))),
+            Err(_) => std::fs::read_to_string(e.path().join("comm")).is_ok_and(|c| {
+                let c = c.trim();
+                c == "maind" || c.ends_with("io.sdk")
+            }),
+        };
+        if holds {
+            pids.push(pid);
+        }
+    }
+    pids
+}
+
+#[cfg(unix)]
+fn pause(pids: &[i32]) {
+    for &p in pids {
+        unsafe { libc::kill(p, libc::SIGSTOP) };
+    }
+}
+
+#[cfg(unix)]
+fn resume(pids: &[i32]) {
+    for &p in pids {
+        unsafe { libc::kill(p, libc::SIGCONT) };
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -262,6 +345,8 @@ pub struct Coordinator {
     paired: Mutex<HashSet<String>>,
     pub unknown: Mutex<VecDeque<String>>,
     stop: AtomicBool,
+    /// Владельцы Zigbee-UART на паузе (io.sdk на Максе); снимаем с паузы в shutdown.
+    radio_pids: Vec<i32>,
 }
 
 fn ieee_hex(b: &[u8]) -> String {
@@ -312,6 +397,7 @@ impl Coordinator {
             paired: Mutex::new(HashSet::new()),
             unknown: Mutex::new(VecDeque::new()),
             stop: AtomicBool::new(false),
+            radio_pids: vec![],
         })
     }
 
@@ -335,19 +421,40 @@ impl Coordinator {
 
     #[cfg(unix)]
     pub fn open(sink: Weak<dyn Sink>) -> Result<Arc<Self>, OpenError> {
-        if is_station2() {
+        if is_station2() && std::path::Path::new(TTY_STATION2).exists() {
             // Станцию 2 выпускали с двумя разными модулями. Сбрасывает модуль сама колонка при загрузке,
             // отдельной линии сброса в /sys у него нет.
             let port = hci::serial::Serial::open(TTY_STATION2, true).map_err(|e| format!("{TTY_STATION2}: {e}"))?;
             if speaks_telink(&port) {
-                return Ok(Self::start(Arc::new(port), sink, false)?);
+                return Ok(Self::start(Arc::new(port), sink, false, vec![])?);
             }
             drop(port);
             // Один сеанс ASH начинается со сброса NCP. Не повторяем его в цикле.
             return station2::open(sink).map_err(|text| OpenError { text, again: false });
         }
-        let port = hci::serial::Serial::open(TTY, false).map_err(|e| format!("{TTY}: {e}"))?;
-        Ok(Self::start(Arc::new(port), sink, true)?)
+        // Миди и Макс: модуль Telink на ttyS2/ttyS4. Владельца порта (на Максе это io.sdk)
+        // ставим на паузу, а при остановке координатора снимаем с паузы.
+        let tty = zigbee_tty();
+        let paused = uart_holders(tty);
+        // Defensive: предыдущий координатор мог умереть по SIGKILL (destroyForcibly в
+        // StationService.clean()), не выполнив shutdown(), и оставить держателя замороженным.
+        // Снимаем паузу перед тем, как поставить свою — иначе io.sdk завис бы до перезагрузки.
+        resume(&paused);
+        pause(&paused);
+        let port = match hci::serial::Serial::open(tty, false) {
+            Ok(p) => p,
+            Err(e) => {
+                resume(&paused);
+                return Err(OpenError { text: format!("{tty}: {e}"), again: true });
+            }
+        };
+        match Self::start(Arc::new(port), sink, true, paused.clone()) {
+            Ok(c) => Ok(c),
+            Err(e) => {
+                resume(&paused);
+                Err(OpenError { text: e, again: true })
+            }
+        }
     }
 
     #[cfg(not(unix))]
@@ -355,7 +462,7 @@ impl Coordinator {
         Err(OpenError { text: "Zigbee есть только на колонке".into(), again: false })
     }
 
-    pub fn start(port: Arc<dyn Port>, sink: Weak<dyn Sink>, reset: bool) -> Result<Arc<Self>, String> {
+    pub fn start(port: Arc<dyn Port>, sink: Weak<dyn Sink>, reset: bool, radio_pids: Vec<i32>) -> Result<Arc<Self>, String> {
         let hci = Hci::start(port);
         if reset {
             let _ = std::fs::write(GPIO_RESET, "1");
@@ -368,7 +475,20 @@ impl Coordinator {
                 }
             }
         }
-        let c = Self::new(Radio::Telink(hci.clone()), sink, NetInfo::default());
+        let c = Arc::new(Self {
+            radio: Radio::Telink(hci.clone()),
+            sink,
+            info: Mutex::new(NetInfo::default()),
+            seq: AtomicU8::new(1),
+            pending: Mutex::new(HashMap::new()),
+            permit_until: Mutex::new(None),
+            interviewing: Mutex::new(HashSet::new()),
+            learning: Mutex::new(HashSet::new()),
+            paired: Mutex::new(HashSet::new()),
+            unknown: Mutex::new(VecDeque::new()),
+            stop: AtomicBool::new(false),
+            radio_pids,
+        });
         let mut info = c.nwk_info()?;
         if !info.formed {
             c.log("Zigbee: сети нет — создаю новую");
@@ -409,6 +529,8 @@ impl Coordinator {
         if let Radio::Telink(hci) = &self.radio {
             hci.shutdown();
         }
+        #[cfg(unix)]
+        resume(&self.radio_pids);
     }
 
     fn log(&self, s: &str) {

@@ -129,15 +129,38 @@ fn memory(text:&str)->(u64,u64){
 }
 fn wireless(text:&str)->i32{
     text.lines().find_map(|line|{let f:Vec<_>=line.split_whitespace().collect();if f.len()<4 || !f[0].ends_with(':'){return None;}
-        let mut dbm=f[3].trim_end_matches('.').parse::<i32>().ok()?;if (129..=255).contains(&dbm){dbm-=256;}
-        (-120..0).contains(&dbm).then_some(dbm)
+        let raw=f[3].trim_end_matches('.').parse::<i32>().ok()?;
+        let dbm=if (129..=255).contains(&raw){raw-256}else{raw};
+        if (-120..0).contains(&dbm){return Some(dbm);}
+        // Станция Макс кодирует «level» шкалой 1..100: RSSI = level - 100. Level 0 (Wi-Fi
+        // выключен или Linux-драйвер не пишет уровень в procfs) — «нет сигнала», а не -100 дБм,
+        // иначе wifi_dbm != 0 и wifi_fallback (wpa_cli / dumpsys) вообще не вызывается.
+        if (1..=100).contains(&raw){return Some(raw-100);}
+        None
     }).unwrap_or(0)
 }
 fn rssi(text:&str)->i32{text.lines().find_map(|line|{let n=line.trim().strip_prefix("RSSI=")?.parse::<i32>().ok()?;(-119..0).contains(&n).then_some(n)}).unwrap_or(0)}
+// «dumpsys wifi» на Android печатает текущее соединение: «mWifiInfo SSID: …, RSSI: -66, …».
+// Берём только актуальную строку mWifiInfo: устаревший RSSI из истории логов dumpsys — не сигнал
+// (при разорванном соединении mWifiInfo даёт RSSI: -127 и мы честно возвращаем 0). Из APK без
+// android.permission.DUMP dumpsys wifi вернёт Permission Denial, и mWifiInfo в выводе не будет.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn dumpsys_rssi(text:&str)->i32{
+    let rssi_of=|line:&str|->Option<i32>{
+        let (_,rest)=line.split_once("RSSI: ")?;
+        let n=rest.split_whitespace().next()?.trim_end_matches(',').parse::<i32>().ok()?;
+        (-120..0).contains(&n).then_some(n)
+    };
+    text.lines().filter(|l|l.contains("mWifiInfo")).find_map(rssi_of).unwrap_or(0)
+}
 async fn wifi_fallback()->i32{
     #[cfg(target_os="linux")]
     if let Ok(Ok(out))=tokio::time::timeout(Duration::from_secs(2),tokio::process::Command::new("wpa_cli").args(["-i","wlan0","signal_poll"]).kill_on_drop(true).output()).await {
         if out.status.success(){return rssi(&String::from_utf8_lossy(&out.stdout));}
+    }
+    #[cfg(target_os="android")]
+    if let Ok(Ok(out))=tokio::time::timeout(Duration::from_secs(2),tokio::process::Command::new("dumpsys").args(["wifi"]).kill_on_drop(true).output()).await {
+        if out.status.success(){return dumpsys_rssi(&String::from_utf8_lossy(&out.stdout));}
     }
     0
 }
@@ -172,10 +195,18 @@ fn disk(path:&Path)->(u64,u64){
     #[test]fn linux_readings_handle_old_kernels_and_guest_ticks(){
         assert_eq!(memory("MemTotal: 262144 kB\nMemAvailable: 32768 kB\nMemFree: 100 kB\n"),(256,32));
         assert_eq!(memory("MemTotal: 262144 kB\nMemFree: 16384 kB\nBuffers: 1024 kB\nCached: 16384 kB\nSReclaimable: 2048 kB\nShmem: 3072 kB\n"),(256,32));
-        assert_eq!(wireless("wlan0: 0000 60. -50. -256\n"),-50);assert_eq!(wireless("wlan0: 0000 60. 207. -256\n"),-49);assert_eq!(rssi("FAIL\nRSSI=-61\n"),-61);assert_eq!(rssi("RSSI=-999"),0);
+        assert_eq!(wireless("wlan0: 0000 60. -50. -256\n"),-50);assert_eq!(wireless("wlan0: 0000 60. 207. -256\n"),-49);assert_eq!(wireless("wlan0: 0000 73. 35. 0.\n"),-65);assert_eq!(wireless("wlan0: 0000 60. 0. -256\n"),0);assert_eq!(rssi("FAIL\nRSSI=-61\n"),-61);assert_eq!(rssi("RSSI=-999"),0);
         let own="1 (odd ) worker) R 0 0 0 0 0 0 0 0 0 0 12 8";
         let first=cpu_times("cpu 20 2 3 70 5 0 0 0 9 1\n",own).unwrap();assert_eq!((first.busy,first.total,first.own),(25,100,20));
         assert_eq!(cpu_delta(Cpu{busy:75,total:200,own:30,..Default::default()},first),(50.0,10.0));assert_eq!(cpu_delta(Cpu{busy:0,total:1,own:0,..Default::default()},first),(0.0,0.0));
+    }
+    #[test]fn dumpsys_wifi_rssi_reads_the_current_connection(){
+        assert_eq!(dumpsys_rssi("mWifiInfo SSID: Home, BSSID: aa:bb:cc, RSSI: -66, Link speed: 520Mbps\nmLastSignalLevel 3\n"),-66);
+        // устаревший RSSI из истории логов без актуальной строки mWifiInfo — не сигнал
+        assert_eq!(dumpsys_rssi("some log\nRSSI: -90, stale\n"),0);
+        // разорванное соединение (RSSI: -127 в mWifiInfo) не цепляет старый RSSI из истории
+        assert_eq!(dumpsys_rssi("mWifiInfo SSID: Home, RSSI: -127, Link speed: 0\nRSSI: -66, stale\n"),0);
+        assert_eq!(dumpsys_rssi("nothing here\n"),0);
     }
     #[test]
     fn resident_memory_is_process_only_and_missing_samples_stay_unknown() {
