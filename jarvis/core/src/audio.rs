@@ -1803,7 +1803,6 @@ mod tests {
 /// Используется и как вход AEC3: там линейное эхо, а канал vqe_0 уже нелинейно очищен VQE.
 pub struct RawMicBuf {
     count: AtomicU64,
-    socket: AtomicBool,
     samples: Mutex<VecDeque<i16>>,
     cap: usize,
     last_ms: AtomicU64,
@@ -1813,7 +1812,6 @@ impl RawMicBuf {
     pub fn new(cap: usize) -> Arc<Self> {
         Arc::new(Self {
             count: AtomicU64::new(0),
-            socket: AtomicBool::new(false),
             samples: Mutex::new(VecDeque::with_capacity(cap)),
             cap,
             last_ms: AtomicU64::new(0),
@@ -1863,10 +1861,6 @@ impl RawMicBuf {
         }
         *cursor = end;
     }
-
-    /// Сокет raw_mic.sock кормится (Миди: vqe_tap шлёт сырой ch0). Тогда микрофонный
-    /// поток не дублируем в буфер; на Максе сокота нет и буфер кормят из микрофонного цикла.
-    pub fn socket_fed(&self) -> bool { self.socket.load(Ordering::Acquire) }
 
     pub fn recent(&self, n: usize) -> Vec<i16> {
         let g = self.samples.lock().unwrap();
@@ -1918,7 +1912,6 @@ pub fn spawn_raw_mic(path: PathBuf, lanes: usize) -> Arc<RawMicBuf> {
                     loop {
                         match sock.recv(&mut buf) {
                             Ok(n) if n >= 2 => {
-                                r.socket.store(true, Ordering::Release);
                                 let pcm: Vec<i16> = buf[..n / 2 * 2]
                                     .chunks_exact(2)
                                     .map(|c| i16::from_le_bytes([c[0], c[1]]))
