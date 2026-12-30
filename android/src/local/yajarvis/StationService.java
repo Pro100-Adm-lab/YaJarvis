@@ -4,6 +4,7 @@ import android.app.*;
 import android.content.*;
 import android.os.*;
 import android.system.Os;
+import android.system.OsConstants;
 import java.io.*;
 import java.net.*;
 import java.nio.charset.StandardCharsets;
@@ -434,6 +435,35 @@ public final class StationService extends Service {
             core.destroyForcibly();
         if (volume != null)
             volume.close();
+        resumeUartHolders();
+    }
+    // Страховка: если координатор поставил держателя ttyS4 (io.sdk / maind) на паузу
+    // и ядро было убито без shutdown(), снимаем паузу — иначе держатель останется
+    // замороженным до перезагрузки. Зеркало Rust uart_holders + resume (comm-фолбэк).
+    private void resumeUartHolders() {
+        File[] procs = new File("/proc").listFiles();
+        if (procs == null)
+            return;
+        for (File p : procs) {
+            if (!p.getName().matches("\\d+"))
+                continue;
+            try (java.io.BufferedReader r = new java.io.BufferedReader(
+                     new java.io.FileReader(new File(p, "comm")))) {
+                String comm = r.readLine();
+                if (comm != null && (comm.trim().equals("maind") || comm.trim().endsWith("io.sdk"))) {
+                    int pid = Integer.parseInt(p.getName());
+                    try {
+                        Os.kill(pid, OsConstants.SIGCONT);
+                        android.util.Log.i("YaStation", "resumeUartHolders: SIGCONT -> " + pid + " (" + comm.trim() + ")");
+                    } catch (Exception e) {
+                        // cross-uid (io.sdk имеет другой uid приложения): EPERM —
+                        // держатель, возможно, и не наш; журналируем вместо молчания.
+                        android.util.Log.w("YaStation", "resumeUartHolders: SIGCONT " + pid + " (" + comm.trim() + ") failed: " + e);
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+        }
     }
     @Override
     public void onDestroy() {
