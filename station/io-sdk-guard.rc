@@ -1,0 +1,21 @@
+# Root guard for io.sdk -- part of the YaJarvis io.sdk watchdog chain.
+#
+# The app watchdog (io_sdk.rs in libjarvis.so) detects the cloud disappearing
+# (Alisa's Home sees the station offline) and writes the pid to kill (a stuck
+# single-threaded worker, else io.sdk's main process) to a kill file; this
+# service runs guard.sh as root, which polls the file and kills the target.
+#
+# Why root: the app (u0_a61) has an empty CapBnd and no su/setuid/setcap, so it
+# cannot signal io.sdk's processes (uid 10039); the stuck worker is not AMS-
+# tracked, so `am crash`/`am kill` do not reach it either. Mirrors
+# station_ssh_boot / maxswitch: init runs a script from /data as root in the
+# shell SELinux domain.
+service io_sdk_guard /system/bin/sh /data/local/io-sdk-guard/guard.sh
+    class main
+    user root
+    group root shell
+    seclabel u:r:shell:s0
+    disabled
+
+on property:sys.boot_completed=1
+    start io_sdk_guard

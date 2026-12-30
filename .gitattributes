@@ -1,6 +1,7 @@
 * text=auto
 *.sh text eol=lf
 S98jarvisd text eol=lf
+*.rc text eol=lf
 *.rs text eol=lf
 *.py text eol=lf
 *.bin binary
