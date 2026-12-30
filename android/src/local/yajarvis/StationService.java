@@ -19,10 +19,11 @@ public final class StationService extends Service {
     private final ScheduledExecutorService worker = Executors.newSingleThreadScheduledExecutor();
     private volatile boolean closed;
     // clean() вызывают и onDestroy() (UI-поток), и finally boot()-потока: при остановке
-    // во время ретраев startMicrophone() они идут параллельно. Guard — ровно один проход.
+    // фоновый micRetry() может ещё идти. Guard — ровно один проход.
     private final java.util.concurrent.atomic.AtomicBoolean cleaned =
         new java.util.concurrent.atomic.AtomicBoolean();
     private boolean polling;
+    private volatile boolean micCaptured;
     private java.lang.Process core;
     private StationAudio audio;
     private MediaVolume volume;
@@ -251,7 +252,8 @@ public final class StationService extends Service {
                         });
                 });
             audio.onPcm = wake::accept;
-            startMicrophone();
+            micCaptured = false;
+            worker.execute(this::micRetry);
             wake.start();
             ready = true;
             getSystemService(NotificationManager.class).cancel(BootReceiver.NOTICE);
@@ -267,35 +269,27 @@ public final class StationService extends Service {
                 clean();
         }
     }
-    // После перезапуска io.sdk (Алиса) может ещё не захватить микрофон: гейт
-    // MaxSwitch отвечает «microphone not released» и раньше ядро умирало вместе
-    // с сервисом. Даём несколько попыток с паузой вместо немедленной остановки.
-    // Ступор рекордера io.sdk (Алиса) после перезапусков живёт минуту и больше:
-    // 40 попыток по 2 с, чтобы ядро не хоронилось раньше выздоровления микрофона.
-    private static final int MIC_ATTEMPTS = 40;
-    private void startMicrophone() throws Exception {
-        Exception failure = null;
-        for (int attempt = 1; attempt <= MIC_ATTEMPTS; attempt++) {
-            try {
-                audio.start();
-                if (attempt > 1)
-                    android.util.Log.i("YaStation", "микрофон захвачен с попытки " + attempt);
+    // Микрофон не должен ронять ядро: гейт MaxSwitch на штатной прошивке (Android 9)
+    // может держать рекордер io.sdk (Алисы) открытым до двух минут и дольше после
+    // перезапусков. Ядро стартует сразу, а захват микрофона повторяется в фоне
+    // каждые 2 с до первого успеха. Wake-поток идемтит без PCM и оживёт сам.
+    private void micRetry() {
+        if (closed || micCaptured)
+            return;
+        try {
+            audio.start();
+            micCaptured = true;
+            if (status.startsWith("Без микрофона"))
+                status = "";
+            android.util.Log.i("YaStation", "микрофон захвачен");
+        } catch (Exception e) {
+            if (closed)
                 return;
-            } catch (Exception e) {
-                failure = e;
-                if (attempt >= MIC_ATTEMPTS || closed)
-                    break;
-                android.util.Log.w("YaStation", "микрофон не готов (" + attempt + "/"
-                    + MIC_ATTEMPTS + "): " + e.getClass().getSimpleName());
-                try {
-                    Thread.sleep(2000);
-                } catch (InterruptedException stopped) {
-                    Thread.currentThread().interrupt();
-                    break;
-                }
-            }
+            if (status.isEmpty())
+                status = "Без микрофона · повтор…";
+            android.util.Log.w("YaStation", "микрофон не готов: " + e.getClass().getSimpleName());
+            worker.schedule(this::micRetry, 2, TimeUnit.SECONDS);
         }
-        throw failure;
     }
     private void fail(String step, Exception ex) {
         status = "Ошибка · " + step + " (" + ex.getClass().getSimpleName() + ")";
