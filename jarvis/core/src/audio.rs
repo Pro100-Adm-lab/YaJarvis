@@ -1750,6 +1750,7 @@ pub fn spawn_raw_mic(path: PathBuf) -> Arc<RawMicBuf> {
                     };
                     let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666));
                     let mut buf = [0u8; 4096];
+                    let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
                     loop {
                         match sock.recv(&mut buf) {
                             Ok(n) if n >= 2 => {
@@ -1761,6 +1762,11 @@ pub fn spawn_raw_mic(path: PathBuf) -> Arc<RawMicBuf> {
                                 r.push(&pcm);
                             }
                             Ok(_) => {}
+                            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                // 2 с тишины: источник (vqe_tap) мог отвалиться —
+                                // сбрасываем флаг, чтобы микрофонный цикл возобновил заполнение.
+                                r.socket.store(false, Ordering::Release);
+                            }
                             Err(_) => break,
                         }
                     }
