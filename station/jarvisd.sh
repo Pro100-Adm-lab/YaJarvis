@@ -634,6 +634,42 @@ dns_stub_on() {
     return 0
 }
 
+# После падения netd в ip rule пропадает правило на таблицу wlan0, хотя сам маршрут в ней жив.
+# Сторож возвращает правило 22000 и поддерживает dns-stub; перезагрузку не делает — только журнал.
+android_net_watch() {
+    [ "$ANDROID" = 1 ] || return 0
+    broken=0
+    while [ ! -f "$D/disabled" ]; do
+        dns_stub_on
+        if ip route get 1.1.1.1 >/dev/null 2>&1; then
+            if [ "$broken" = 1 ]; then
+                echo "$(date) сеть: маршрут снова работает" >>"$LOG"
+                broken=0
+            fi
+        else
+            table=$(ip route show table all 2>/dev/null | awk '$1 == "default" && $2 == "via" {
+                t = ""; d = ""
+                for (i = 1; i <= NF; i++) {
+                    if ($i == "table") t = $(i + 1)
+                    if ($i == "dev") d = $(i + 1)
+                }
+                print (t != "" ? t : d); exit
+            }')
+            if [ -n "$table" ] && ! ip rule show 2>/dev/null | grep -q "^22000:.*lookup $table"; then
+                ip rule add priority 22000 from all fwmark 0x0/0xffff lookup "$table" 2>/dev/null || true
+            fi
+            if ip route get 1.1.1.1 >/dev/null 2>&1; then
+                echo "$(date) сеть: добавлено правило 22000 через таблицу $table" >>"$LOG"
+                broken=0
+            elif [ "$broken" = 0 ]; then
+                echo "$(date) сеть: нет маршрута наружу (таблица ${table:-не найдена}) — нужна перезагрузка" >>"$LOG"
+                broken=1
+            fi
+        fi
+        sleep 30
+    done
+}
+
 case "$1" in
 enable-boot) android_boot_script on ;;
 detach-android)
@@ -667,8 +703,13 @@ boot)
         rm -f "$RUN/quiet-watch.pid"
         start_stop_daemon -S -b -m -p "$RUN/quiet-watch.pid" -x "$SHELL_BIN" -- "$D/jarvisd.sh" watch-quiet
     fi
+    if [ "$ANDROID" = 1 ]; then
+        rm -f "$RUN/net-watch.pid"
+        start_stop_daemon -S -b -m -p "$RUN/net-watch.pid" -x "$SHELL_BIN" -- "$D/jarvisd.sh" watch-net
+    fi
     ;;
 watch-quiet) android_quiet_watch ;;
+watch-net) android_net_watch ;;
 start) start ;;
 loop) loop ;;
 stop)
