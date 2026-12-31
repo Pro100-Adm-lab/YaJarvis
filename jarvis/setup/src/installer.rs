@@ -1037,7 +1037,15 @@ fi"#, None).await?;
         if !conn.is_ssh() && initial_uid.trim() != "0" {
             su_bin = self.probe_adb_su(target).await;
         }
-        let probe = r#"id -u
+        // Android 6 (Станция 1): busybox-smp даёт awk/df -P/sha256sum/head, которых нет в toolbox.
+        let probe = r#"if [ -x /system/bin/busybox-smp ]; then
+    b=/system/bin/busybox-smp
+    df() { "$b" df -P "$@"; }
+    awk() { "$b" awk "$@"; }
+    sha256sum() { "$b" sha256sum "$@"; }
+    head() { "$b" head "$@"; }
+fi
+id -u
 uname -m
 df -k /data 2>/dev/null | awk 'END{print $4}'
 awk '/MemTotal/{print $2}' /proc/meminfo 2>/dev/null
