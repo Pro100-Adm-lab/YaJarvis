@@ -2656,9 +2656,11 @@ async fn stage_install_android(
         app.log(&format!("Копирую {name}"));
         app.conn_push(conn, &temp.join(name), &format!("{stage}/{name}"))
             .await?;
-        let actual = app
-            .conn_shell(conn, &format!("sha256sum {stage}/{name}"), sp.su_bin.as_deref())
-            .await?;
+        // Android 6 (Станция 1): в toolbox нет sha256sum, busybox-smp даёт его без временных /usr/bin.
+        let sum = format!(
+            "if [ -x /system/bin/busybox-smp ]; then /system/bin/busybox-smp sha256sum {stage}/{name}; else sha256sum {stage}/{name}; fi"
+        );
+        let actual = app.conn_shell(conn, &sum, sp.su_bin.as_deref()).await?;
         if actual.split_whitespace().next() != Some(digest.as_str()) {
             return Err(format!("Файл {name} повреждён при передаче"));
         }
