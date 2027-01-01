@@ -104,15 +104,17 @@ async fn startup_clears_what_interrupted_installs_and_earlier_removals_left() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// Обрыв между переименованиями: манифест не читается, но данные не теряем —
+/// пакет доводят обратно, а проверку перед запуском выполнит scan() (max.31).
 #[tokio::test]
-async fn startup_keeps_the_only_copy_of_a_package_it_cannot_bring_back() {
+async fn startup_restores_a_package_with_a_broken_manifest_and_keeps_its_data() {
     let dir = temp();
     put(&dir, "plugins/torn.old/main.lua", "манифест не читается");
     put(&dir, "plugins/torn.tmp/data/keep.txt", "мои данные");
     put(&dir, "plugins-data/torn.json", "{}");
     let host = Host::new(dir.clone(), Hooks::default());
     host.load().await;
-    assert_eq!(files(&dir), ["plugins-data/torn.json", "plugins.json", "plugins/torn.old/main.lua", "plugins/torn.tmp/data/keep.txt"]);
+    assert_eq!(files(&dir), ["plugins-data/torn.json", "plugins.json", "plugins/torn/data/keep.txt", "plugins/torn/main.lua"]);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
