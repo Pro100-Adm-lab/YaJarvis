@@ -43,6 +43,11 @@ final class StationAudio implements AutoCloseable {
     private long outputInode;
     private Thread captureThread;
     private Thread playbackThread;
+    // Buffer size for (re)opening the recorder; recorded in start().
+    private int micBytes;
+    // Raised by requestReacquire() when a voice turn starts; the capture thread
+    // consumes it to reopen a recorder it released for a quiet room.
+    private volatile boolean reacquire;
 
     StationAudio(File dir, Consumer<String> error) {
         this.error = error;
@@ -64,7 +69,8 @@ final class StationAudio implements AutoCloseable {
             throw new IOException("16 kHz microphone is unavailable");
 
         LocalSocket socket = new LocalSocket();
-        Microphone mic = openMicrophone(Math.max(minimum, MIC_FRAME_BYTES * 8));
+        micBytes = Math.max(minimum, MIC_FRAME_BYTES * 8);
+        Microphone mic = openMicrophone(micBytes);
         try {
             removeStaleOutput();
             socket.bind(address(outputPath));
@@ -84,6 +90,12 @@ final class StationAudio implements AutoCloseable {
             listener = null;
             throw failure;
         }
+    }
+
+    // Called by StationService when a voice turn starts (talking false -> true):
+    // the capture thread reopens the recorder it released for a quiet room.
+    void requestReacquire() {
+        reacquire = true;
     }
 
     private void removeStaleOutput() throws IOException, ErrnoException {
@@ -179,6 +191,44 @@ final class StationAudio implements AutoCloseable {
         boolean reportedSocketError = false;
         try {
             while (running) {
+                // Ask-back: the service raises `reacquire` when a voice turn
+                // starts (talking false -> true). Reopen a recorder that was
+                // released for a quiet room; if one is still held the request is
+                // already satisfied and the flag is simply cleared.
+                if (reacquire) {
+                    if (record == null) {
+                        Microphone fresh = null;
+                        while (running && fresh == null) {
+                            try {
+                                fresh = openMicrophone(micBytes);
+                            } catch (IOException retry) {
+                                Thread.sleep(400);
+                            }
+                        }
+                        if (fresh == null)
+                            break;
+                        mic = fresh;
+                        record = mic.record;
+                        offset = 0;
+                    }
+                    reacquire = false;
+                    continue;
+                }
+                // Quiet handoff: after a silence window release the recorder so
+                // Alice (io.sdk) can capture again, then park. The core keeps
+                // hearing through the mic tee, so the panel stays "on air".
+                if (record != null && MaxInput.quiet()) {
+                    mic.close();
+                    mic = null;
+                    record = null;
+                    offset = 0;
+                    while (running && !reacquire) {
+                        Thread.sleep(100);
+                    }
+                    if (!running)
+                        break;
+                    continue;
+                }
                 int count = record.read(frame, offset, frame.length - offset, AudioRecord.READ_NON_BLOCKING);
                 if (count < 0)
                     throw new IOException("Microphone read failed: " + count);
@@ -236,7 +286,8 @@ final class StationAudio implements AutoCloseable {
                 error.accept("Microphone: " + e.getMessage());
         } finally {
             closeSocket(sender);
-            mic.close();
+            if (mic != null)
+                mic.close();
         }
     }
 
