@@ -24,6 +24,9 @@ public final class StationService extends Service {
         new java.util.concurrent.atomic.AtomicBoolean();
     private boolean polling;
     private volatile boolean micCaptured;
+    // Previous "talking" state seen by poll(); the false -> true edge re-acquires
+    // the microphone (the service asks StationAudio to reopen the recorder).
+    private boolean lastTalking;
     private java.lang.Process core;
     private StationAudio audio;
     private MediaVolume volume;
@@ -479,6 +482,11 @@ public final class StationService extends Service {
             panelUrl = s.isNull("panel") ? "" : s.optString("panel");
             failures = 0;
             boolean busy = s.getBoolean("talking");
+            // A fresh voice turn is the cue to take the microphone back: the
+            // recorder may have been released for a quiet room (StationAudio).
+            if (busy && !lastTalking && audio != null)
+                audio.requestReacquire();
+            lastTalking = busy;
             wake.enabled = !busy && s.optBoolean("wake");
             if (busy)
                 showUntil = 0;
