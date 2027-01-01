@@ -41,6 +41,95 @@ use std::{
     time::Duration,
 };
 
+/// DNS для статических musl-плагинов на Android. Свойства `net.dns*` упразднены (Android 8+),
+/// а musl-статика не ходит в dnsproxyd — нужен resolv.conf. Цепочка: YJ_DNS из APK
+/// (ConnectivityManager.getDnsServers(), без android.permission.DUMP), затем net.dns* (Android ≤ 7),
+/// dumpsys connectivity (shell-режим), шлюз из /proc/net/route, резервный DNS — resolv.conf
+/// создаётся всегда.
+#[cfg(target_os = "android")]
+fn plugin_dns_servers() -> Vec<std::net::Ipv4Addr> {
+    use std::net::Ipv4Addr;
+    let mut servers: Vec<Ipv4Addr> = vec![];
+    if let Ok(v) = std::env::var("YJ_DNS") {
+        servers.extend(v.split(|c| c == ',' || c == ';' || c == ' ').filter_map(|s| s.trim().parse::<Ipv4Addr>().ok()));
+    }
+    if servers.is_empty()
+        && let Ok(v) = std::process::Command::new("/system/bin/getprop").arg("net.dns1").output()
+    {
+        if let Some(ip) = String::from_utf8_lossy(&v.stdout).trim().parse::<Ipv4Addr>().ok() {
+            servers.push(ip);
+        }
+    }
+    if servers.is_empty()
+        && let Ok(v) = std::process::Command::new("/system/bin/dumpsys").arg("connectivity").output()
+        && v.status.success()
+    {
+        for line in String::from_utf8_lossy(&v.stdout).lines() {
+            if let Some(rest) = line.trim().strip_prefix("DnsServers: ") {
+                servers.extend(
+                    rest.split(|c| c == ',' || c == ' ' || c == '[' || c == ']')
+                        .filter_map(|s| s.trim().parse::<Ipv4Addr>().ok()),
+                );
+            }
+        }
+    }
+    if servers.is_empty()
+        && let Ok(text) = std::fs::read_to_string("/proc/net/route")
+    {
+        for line in text.lines().skip(1) {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            if f.len() >= 3 && f[1] == "00000000"
+                && let Ok(g) = u32::from_str_radix(f[2], 16)
+            {
+                servers.push(Ipv4Addr::from(g.swap_bytes()));
+                break;
+            }
+        }
+    }
+    if servers.is_empty() {
+        servers.push(Ipv4Addr::new(77, 88, 8, 8));
+    }
+    servers
+}
+
+/// Подготовка Rust-плагина на Android ARM64 — общая для official.rs и process.rs:
+/// resolv.conf всегда + патч строки `/etc/resolv.conf` в относительный `resolv.conf`
+/// (musl-статика иначе уходит на мёртвый 127.0.0.1:53). `.max-arm64` не перезаписываем
+/// на флеш, если он уже актуален. На Android 10+ SELinux W^X (app_data_file) запретит
+/// execve пропатченных бинарников из getFilesDir() — на Станции Макс (Android 9) ещё разрешено.
+#[cfg(target_os = "android")]
+pub(super) fn android_rust_plugin_exe(exe: &Path, dir: &Path, data: &Path) -> Result<PathBuf, String> {
+    let mut conf = String::new();
+    for s in plugin_dns_servers() {
+        conf.push_str(&format!("nameserver {s}\n"));
+    }
+    jarvis_station::atomic(&data.join("resolv.conf"), conf.as_bytes()).map_err(|e| e.to_string())?;
+    let patched = dir.join(".max-arm64");
+    if let (Ok(src), Ok(out)) = (std::fs::metadata(exe), std::fs::metadata(&patched))
+        && out.len() == src.len()
+        && out.modified().ok() >= src.modified().ok()
+    {
+        return Ok(patched);
+    }
+    let mut raw = std::fs::read(exe).map_err(|e| e.to_string())?;
+    let old = b"/etc/resolv.conf\0";
+    if let Some(i) = raw
+        .windows(old.len())
+        .position(|v| v == old)
+        .filter(|i| !raw[i + old.len()..].windows(old.len()).any(|x| x == old))
+    {
+        raw[i..i + old.len()].fill(0);
+        raw[i..i + 11].copy_from_slice(b"resolv.conf");
+        use std::os::unix::fs::PermissionsExt;
+        jarvis_station::atomic(&patched, &raw).map_err(|e| e.to_string())?;
+        std::fs::set_permissions(&patched, std::fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
+        Ok(patched)
+    } else {
+        let _ = std::fs::remove_file(&patched);
+        Ok(exe.to_path_buf())
+    }
+}
+
 /// Один замок на хранилища Lua-плагинов (`plugins-data/<id>.json`): их пишет плагин и стирает удаление.
 static STORE_LOCK: Mutex<()> = Mutex::new(());
 

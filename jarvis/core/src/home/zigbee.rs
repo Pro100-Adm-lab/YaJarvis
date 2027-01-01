@@ -84,6 +84,28 @@ pub fn alice_owns_radio() -> bool {
     })
 }
 
+/// comm процессов из /proc (pid-каталоги). При hidepid=2 чужой /proc/<pid>/fd не читается,
+/// а comm читается — поэтому детекция по comm годится как запасной путь.
+fn radio_comms() -> Vec<String> {
+    let Ok(dir) = std::fs::read_dir("/proc") else { return vec![] };
+    dir.flatten().filter_map(|e| {
+        let name = e.file_name();
+        let is_pid = name
+            .to_str()
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+        if !is_pid {
+            return None;
+        }
+        std::fs::read_to_string(e.path().join("comm")).ok().map(|c| c.trim().to_string())
+    }).collect()
+}
+
+/// Запущена ли прошивка Алисы (maind) — тогда модуль занят прошивкой и координатор ждёт.
+/// io.sdk в одиночку не блокирует.
+pub fn alice_firmware_running() -> bool {
+    radio_comms().iter().any(|c| c == "maind")
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NetInfo {
     pub formed: bool,

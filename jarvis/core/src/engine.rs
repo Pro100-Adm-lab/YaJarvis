@@ -2297,12 +2297,6 @@ impl Engine {
                         let reply_ready = reply_settled(st.playback_started_at, st.playback_ends_at, now);
                         (st.live.clone(), st.busy, playback, holding, before_wake, reply_ready)
                     };
-                    // Макс не имеет vqe_tap: raw_mic.sock нечем кормить, поэтому
-                    // контрактивация и акустика комнаты получают тот же сырой поток,
-                    // что и кольцо. На Миди сокет кормит vqe_tap — не дублируем.
-                    if !e.raw_mic.socket_fed() {
-                        e.raw_mic.push(&raw);
-                    }
                     let boost_db = e.store.mic_boost_db();
                     let called = *e.called.lock().unwrap();
                     let behind = raw.received_at.elapsed();
@@ -4097,8 +4091,7 @@ impl Engine {
         if by_word {
             self.start_phrase_spot(phrase_audio(&clip), epoch, &wake_phrase, unsure);
         }
-        // «Android» — Vosk-голос: сырой клип нужен контрактивации, как и по слову.
-        let raw_clip = if by_word || source == "Android" { self.raw_mic.recent(clip.len()) } else { vec![] };
+        let raw_clip = if by_word { self.raw_mic.recent(clip.len()) } else { vec![] };
         // как у Алисы: услышал слово — сразу кольцо и разговор; проверка имени расшифровкой — по галочке
         let sure = !unsure || !self.store.with(|s| s.profiles.iter().any(|p| p.id == resolved_profile_id && hears_name(p)));
         if sure && opening.is_none() {
@@ -5458,19 +5451,16 @@ impl Engine {
             .and_then(|id| s.profiles.iter().find(|p| p.id == id).cloned())
             .unwrap_or_else(|| s.active_profile());
         let mut profile = ConversationProfile::new(initial_profile);
-        // Vosk-голос («Android») тоже проходит контрактивацию, не только by_word.
-        if (by_word || source == "Android")
+        if by_word
             && s.counteractivation_enabled
             && self.bio.available()
             && clip.len() >= 3200
             && raw_clip.len() == clip.len()
             && let Some(score) = self.bio.counteractivation_score(&clip, &raw_clip)
+            && score >= 0.5
         {
-            if score >= 0.5 {
-                log::info!("Джарвис: активация отменена контрактивацией (score {score:.2})");
-                return None;
-            }
-            log::info!("Джарвис: контрактивация активацию не отменила (score {score:.2})");
+            log::info!("Джарвис: активация отменена контрактивацией (score {score:.2})");
+            return None;
         }
         let mut speaker = None;
         // Сравнивать не с чем или программа недавно не смогла — не запускаем её на каждое имя.
